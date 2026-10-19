@@ -1,0 +1,40 @@
+--- run 1
+hash_compute     ok        rpc     531.05 µs   local       1.69 µs
+sorted_array     ok        rpc    5846.86 µs   local      16.38 µs
+matrix_multiply  ok        rpc     290.34 µs   local       0.68 µs
+--- run 2
+hash_compute     ok        rpc     474.98 µs   local       1.75 µs
+sorted_array     ok        rpc     608.29 µs   local      18.26 µs
+matrix_multiply  ok        rpc     642.43 µs   local       2.26 µs
+--- run 3
+hash_compute     ok        rpc     481.77 µs   local       1.85 µs
+sorted_array     ok        rpc     539.38 µs   local      20.80 µs
+matrix_multiply  ok        rpc    1101.40 µs   local       0.96 µs
+--- run 4
+hash_compute     ok        rpc     823.25 µs   local       2.38 µs
+sorted_array     ok        rpc    1426.72 µs   local      20.18 µs
+matrix_multiply  ok        rpc    5665.68 µs   local       0.84 µs
+--- run 5
+hash_compute     ok        rpc     467.27 µs   local       1.97 µs
+sorted_array     ok        rpc     500.21 µs   local      20.24 µs
+matrix_multiply  ok        rpc    1009.67 µs   local      10.28 µs
+--- run 6
+hash_compute     ok        rpc     389.62 µs   local       2.11 µs
+sorted_array     ok        rpc     629.58 µs   local      20.20 µs
+matrix_multiply  ok        rpc     491.56 µs   local       0.81 µs
+--- run 7
+hash_compute     ok        rpc     514.08 µs   local       2.60 µs
+sorted_array     ok        rpc     381.29 µs   local      14.16 µs
+matrix_multiply  ok        rpc     454.81 µs   local       0.62 µs
+--- run 8
+hash_compute     ok        rpc     473.34 µs   local       2.18 µs
+sorted_array     ok        rpc     447.39 µs   local      19.96 µs
+matrix_multiply  ok        rpc     348.56 µs   local       0.90 µs
+--- run 9
+hash_compute     ok        rpc     371.76 µs   local       1.73 µs
+sorted_array     ok        rpc     382.25 µs   local      18.77 µs
+matrix_multiply  ok        rpc     286.82 µs   local       0.80 µs
+--- run 10
+hash_compute     ok        rpc     466.06 µs   local       1.86 µs
+sorted_array     ok        rpc     327.20 µs   local      16.85 µs
+matrix_multiply  ok        rpc     239.17 µs   local       0.58 µs

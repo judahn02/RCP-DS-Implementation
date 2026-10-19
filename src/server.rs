@@ -1,0 +1,68 @@
+mod rpc_runtime_server;
+use rpc_runtime_server::{RpcServer};
+use crate::functions::{hash_compute, matrix_multiply, sorted_array};
+use crate::stubs::Param;
+
+use std::time::Instant;
+
+// Stubs: unpack the parameters, call the real function, pack its result.
+// They return None (an error to the sender) if the parameters don't match.
+// Each prints how long the function itself took, not counting packing or the network.
+fn hash_compute_stub(params: &[Param]) -> Option<Box<[Param]>> {
+    match params {
+        [Param::U8s(data)] => {
+            let start = Instant::now();
+            let hash = hash_compute(data);
+            println!("hash_compute: {:.2} µs", start.elapsed().as_secs_f64() * 1_000_000.0);
+            Some([Param::U8s(hash.into())].into())
+        },
+        _ => None,
+    }
+}
+
+fn sorted_array_stub(params: &[Param]) -> Option<Box<[Param]>> {
+    match params {
+        [Param::I32s(array)] => {
+            let start = Instant::now();
+            let sorted = sorted_array(array);
+            println!("sorted_array: {:.2} µs", start.elapsed().as_secs_f64() * 1_000_000.0);
+            Some([Param::I32s(sorted)].into())
+        },
+        _ => None,
+    }
+}
+
+fn matrix_multiply_stub(params: &[Param]) -> Option<Box<[Param]>> {
+    match params {
+        // Square n x n matrices only: both must hold exactly n * n values.
+        [Param::F64s(mat_a), Param::F64s(mat_b), Param::I32(n)] => {
+            let n = usize::try_from(*n).ok()?;
+            if n == 0 || mat_a.len() != n * n || mat_b.len() != n * n {
+                return None;
+            }
+            let start = Instant::now();
+            let product = matrix_multiply(mat_a, mat_b, n);
+            println!("matrix_multiply: {:.2} µs", start.elapsed().as_secs_f64() * 1_000_000.0);
+            Some([Param::F64s(product)].into())
+        }
+        _ => None,
+    }
+}
+
+pub fn server_main(args: &[String]) {
+    // Checks and expects: server <port>
+    let Some(port) = args.first().and_then(|p| p.parse::<u16>().ok()) else {
+        eprintln!("usage: rcp_implementation server <port>");
+        std::process::exit(1);
+    };
+
+    let mut server = RpcServer::new(port);
+    // I wanted more potential for server stuff, 
+    //.    so this is why I chose to do it this way.
+    
+    server.link("hash_compute", hash_compute_stub);
+    server.link("sorted_array", sorted_array_stub);
+    server.link("matrix_multiply", matrix_multiply_stub);
+    
+    server.initiate();
+}

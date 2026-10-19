@@ -1,0 +1,35 @@
+{
+	"comments": [
+		" RCP assumtes a datatype is in an array if the size is >1 or wild '*'.",
+		"* means wild, can be any data type or size respectively",
+		"byte: a byte array",
+		"int: a 32 bit integer",
+		"double: a 64 bit float"
+	],
+
+	"hash_compute": {
+		"comment": "data type does not matter nor array size. Return size is 64 if you are using Rust.",
+		"parameters": [
+			["*", "*"]
+		],
+		"return": ["byte", 65]
+	},
+
+	"sorted_array": {
+		"comment": "",
+		"parameters": [
+			["int", "*"]
+		],
+		"return": ["int", "*"]
+	},
+
+	"matrix_multiply": {
+		"comment": "RCP does not check if matricies are multipliable.",
+		"parameters": [
+			["double", "*"],
+			["double", "*"],
+            ["int", 1]
+		],
+		"return": ["double", "*"]
+	}
+}
