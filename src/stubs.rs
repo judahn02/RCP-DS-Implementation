@@ -9,6 +9,7 @@
 //
 // Numbers are sent big-endian. Arrays are 1-D: their elements are back to back,
 // so the length comes from the size of the data.
+// Text (protocol type "char") is sent as UTF-8 bytes, so a char may take 1 to 4 bytes.
 
 
 // This will have dedicated converting and expectation of structure, for now its inspired by
@@ -25,6 +26,8 @@ pub enum Param {
     U8s(Box<[u8]>),
     I32s(Box<[i32]>),
     F64s(Box<[f64]>),
+    // Protocol "char" array. Kept as UTF-8 text, not Rust's 4-byte char.
+    Chars(Box<str>),
 }
 
 impl Param {
@@ -34,6 +37,7 @@ impl Param {
             Param::U8s(_) => b"u8[]",
             Param::I32s(_) => b"i32[]",
             Param::F64s(_) => b"f64[]",
+            Param::Chars(_) => b"char[]",
         }
     }
 }
@@ -61,6 +65,7 @@ pub fn pack(params: &[Param]) -> Box<[u8]> {
             Param::U8s(v) => push_escaped(&mut out, v),
             Param::I32s(v) => v.iter().for_each(|x| push_escaped(&mut out, &x.to_be_bytes())),
             Param::F64s(v) => v.iter().for_each(|x| push_escaped(&mut out, &x.to_be_bytes())),
+            Param::Chars(v) => push_escaped(&mut out, v.as_bytes()),
         }
     }
     out.into_boxed_slice()
@@ -110,6 +115,8 @@ fn decode(tag: &[u8], data: &[u8]) -> Option<Param> {
         b"u8[]" => Some(Param::U8s(data.into())),
         b"i32[]" => Some(Param::I32s(decode_array(data, i32::from_be_bytes)?)),
         b"f64[]" => Some(Param::F64s(decode_array(data, f64::from_be_bytes)?)),
+        // Rejects bytes that aren't valid UTF-8.
+        b"char[]" => Some(Param::Chars(std::str::from_utf8(data).ok()?.into())),
         _ => None,
     }
 }
@@ -186,7 +193,7 @@ impl Element for f64 {
     }
 }
 
-// One argument: an i32, or a 1-D array of an Element type.
+// One argument: an i32, a 1-D array of an Element type, or text.
 pub trait ToParam {
     fn to_param(&self) -> Param;
 }
@@ -203,13 +210,26 @@ impl<T: Element, const N: usize> ToParam for [T; N] {
     fn to_param(&self) -> Param { T::array_param(self) }
 }
 
+impl ToParam for str {
+    fn to_param(&self) -> Param { Param::Chars(self.into()) }
+}
+
+impl ToParam for String {
+    fn to_param(&self) -> Param { Param::Chars(self.as_str().into()) }
+}
+
 impl<T: ToParam + ?Sized> ToParam for &T {
     fn to_param(&self) -> Param { (**self).to_param() }
 }
 
-// An argument list: a tuple of 1 to 3 arguments, like (&data,) or (&mat_a, &mat_b, 4).
+// An argument list: a tuple of 0 to 3 arguments, like (), (&data,) or (&mat_a, &mat_b, 4).
 pub trait ToParams {
     fn to_params(&self) -> Vec<Param>;
+}
+
+// No arguments, for functions like flush and info.
+impl ToParams for () {
+    fn to_params(&self) -> Vec<Param> { Vec::new() }
 }
 
 impl<A: ToParam> ToParams for (A,) {
@@ -255,6 +275,19 @@ impl<T: Element> FromResult for Box<[T]> {
                 }
                 None => false,
             },
+            _ => false,
+        }
+    }
+}
+
+// Text results, like info's JSON.
+impl FromResult for String {
+    fn write_from(&mut self, results: &[Param]) -> bool {
+        match results {
+            [Param::Chars(v)] => {
+                *self = v.as_ref().into();
+                true
+            }
             _ => false,
         }
     }

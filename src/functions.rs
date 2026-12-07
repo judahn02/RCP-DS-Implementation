@@ -35,6 +35,36 @@ pub fn matrix_multiply(mat_a: &[f64], mat_b: &[f64], n: usize) -> Box<[f64]> {
     result.into_boxed_slice()
 }
 
+// ---- File functions (skeletons) ----
+// Each returns None until it's implemented, or when it fails; the server then sends FAILED to the client.
+// The meaning of the int parameters is not fixed by protocol.json yet: offset and length are placeholders.
+
+// protocol: read(int, int) -> byte[*]
+#[allow(unused_variables)]
+pub fn read(offset: i32, length: i32) -> Option<Box<[u8]>> {
+    // TODO: return the requested bytes from the file.
+    None
+}
+
+// protocol: write(int, byte[*]) -> int
+#[allow(unused_variables)]
+pub fn write(offset: i32, data: &[u8]) -> Option<i32> {
+    // TODO: write data to the file and return a count or status.
+    None
+}
+
+// protocol: flush() -> int
+pub fn flush() -> Option<i32> {
+    // TODO: decide what flush does, then return a status.
+    None
+}
+
+// protocol: info() -> char[*], the file's metadata as JSON text.
+pub fn info() -> Option<String> {
+    // TODO: build the metadata JSON.
+    None
+}
+
 // SHA-256 round constants (FIPS 180-4, section 4.2.2).
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,

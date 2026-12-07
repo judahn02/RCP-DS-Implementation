@@ -1,6 +1,6 @@
 mod rpc_runtime_server;
 use rpc_runtime_server::{RpcServer};
-use crate::functions::{hash_compute, matrix_multiply, sorted_array};
+use crate::functions::{flush, hash_compute, info, matrix_multiply, read, sorted_array, write};
 use crate::stubs::Param;
 
 use std::time::Instant;
@@ -49,6 +49,57 @@ fn matrix_multiply_stub(params: &[Param]) -> Option<Box<[Param]>> {
     }
 }
 
+// ---- File function stubs ----
+// The parameter checks and packing are done; the logic goes in functions.rs.
+
+fn read_stub(params: &[Param]) -> Option<Box<[Param]>> {
+    match params {
+        [Param::I32(offset), Param::I32(length)] => {
+            let start = Instant::now();
+            let bytes = read(*offset, *length)?;
+            println!("read: {:.2} µs", start.elapsed().as_secs_f64() * 1_000_000.0);
+            Some([Param::U8s(bytes)].into())
+        }
+        _ => None,
+    }
+}
+
+fn write_stub(params: &[Param]) -> Option<Box<[Param]>> {
+    match params {
+        [Param::I32(offset), Param::U8s(data)] => {
+            let start = Instant::now();
+            let written = write(*offset, data)?;
+            println!("write: {:.2} µs", start.elapsed().as_secs_f64() * 1_000_000.0);
+            Some([Param::I32(written)].into())
+        }
+        _ => None,
+    }
+}
+
+fn flush_stub(params: &[Param]) -> Option<Box<[Param]>> {
+    match params {
+        [] => {
+            let start = Instant::now();
+            let status = flush()?;
+            println!("flush: {:.2} µs", start.elapsed().as_secs_f64() * 1_000_000.0);
+            Some([Param::I32(status)].into())
+        }
+        _ => None,
+    }
+}
+
+fn info_stub(params: &[Param]) -> Option<Box<[Param]>> {
+    match params {
+        [] => {
+            let start = Instant::now();
+            let json = info()?;
+            println!("info: {:.2} µs", start.elapsed().as_secs_f64() * 1_000_000.0);
+            Some([Param::Chars(json.into())].into())
+        }
+        _ => None,
+    }
+}
+
 pub fn server_main(args: &[String]) {
     // Checks and expects: server <port>
     let Some(port) = args.first().and_then(|p| p.parse::<u16>().ok()) else {
@@ -63,6 +114,10 @@ pub fn server_main(args: &[String]) {
     server.link("hash_compute", hash_compute_stub);
     server.link("sorted_array", sorted_array_stub);
     server.link("matrix_multiply", matrix_multiply_stub);
+    server.link("read", read_stub);
+    server.link("write", write_stub);
+    server.link("flush", flush_stub);
+    server.link("info", info_stub);
     
     server.initiate();
 }

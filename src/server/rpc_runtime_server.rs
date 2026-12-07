@@ -52,7 +52,7 @@ enum Slot {
 // One slot per function the server can serve, indexed by slot().
 // Slot 0 is request_id, which the server provides itself.
 // Slot count is edited by RPClib. 
-const SLOT_COUNT: usize = 4;
+const SLOT_COUNT: usize = 8;
 
 // data struct that will be shared for functions.
 pub struct RpcServer {
@@ -99,6 +99,14 @@ impl RpcServer {
             Some(2)
         } else if name == "matrix_multiply" {
             Some(3)
+        } else if name == "read" {
+            Some(4)
+        } else if name == "write" {
+            Some(5)
+        } else if name == "flush" {
+            Some(6)
+        } else if name == "info" {
+            Some(7)
         } else {
             None
         }

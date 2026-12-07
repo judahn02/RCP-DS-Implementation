@@ -1,0 +1,5 @@
+Goals
+1. Send over and back "Hello World!"
+    - list questions to address in questions.txt
+2. Switch to a UDP based communication.
+3. Implement a realistic network simulation (insert database inter rack latency)

@@ -4,7 +4,8 @@
 		"* means wild, can be any data type or size respectively",
 		"byte: a byte array",
 		"int: a 32 bit integer",
-		"double: a 64 bit float"
+		"double: a 64 bit float",
+		"char: UTF-8 bytes"
 	],
 
 	"hash_compute": {
@@ -31,5 +32,40 @@
             ["int", 1]
 		],
 		"return": ["double", "*"]
+	},
+
+
+	"read" : {
+	"comment": "only byte-for-byte is supported",
+	"parameters": [
+	  ["int", 1],
+		["int", 1]
+	],
+	"return": ["byte", "*"]
+	},
+
+	"write" : {
+	"comment": "only byte-for-byte is supported",
+	"parameters" : [
+	  ["int", 1],
+		["byte", "*"]
+	],
+	"return": ["int",1]
+	},
+
+	"flush": {
+	"comment": "I am not sure how this will work",
+	"parameters" : [
+
+	],
+	"return": ["int", 1]
+	},
+
+	"info": {
+	"comment": "metadata of the file, sent over as JSON",
+	"parameters": [
+
+	],
+	"return":["char", "*"]
 	}
 }

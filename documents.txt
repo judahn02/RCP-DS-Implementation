@@ -1,0 +1,6 @@
+VM's for testing will be on my proxmox server:
+192.168.2.30, 192.168.2.31, and 192.168.2.32
+The first node will have 60GB HHD, 16GB Mem, 4 vCPUs
+The 2nd and 3rd (the client) will have 32GB HHD, 8GB, 2 vCPUs
+The IDs are 111, 112, 117
+They are all on debian 13

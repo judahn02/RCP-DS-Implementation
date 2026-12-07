@@ -1,0 +1,2 @@
+character is not a problem if two clients are sharing a file, but what if the files are byte encoded of other objects like integers?
+- how should two clients share a byte-encoded file?
