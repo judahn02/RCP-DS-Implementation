@@ -1,0 +1,27 @@
+# fio jobs for the NBD disk. scripts/client.sh sets NBD_DEV, FIO_RUNTIME and FIO_IODEPTH.
+# Each job runs on its own (stonewall), one after another, over the whole raw device.
+
+[global]
+filename=${NBD_DEV}
+ioengine=libaio
+direct=1
+iodepth=${FIO_IODEPTH}
+runtime=${FIO_RUNTIME}
+time_based=1
+stonewall
+
+[randread-4k]
+rw=randread
+bs=4k
+
+[randwrite-4k]
+rw=randwrite
+bs=4k
+
+[seqread-1m]
+rw=read
+bs=1M
+
+[seqwrite-1m]
+rw=write
+bs=1M

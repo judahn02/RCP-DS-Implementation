@@ -4,3 +4,15 @@ The first node will have 60GB HHD, 16GB Mem, 4 vCPUs
 The 2nd and 3rd (the client) will have 32GB HHD, 8GB, 2 vCPUs
 The IDs are 111, 112, 117
 They are all on debian 13
+
+
+every function call is handled by a thread
+every thread has an instance of the sharedState class.
+The sharedState class controlls islolation of files.
+
+
+Decide how block payloads travel on the wire and justify the choice in your write-up
+On a TCP listening port, new connections are passed to threads and call
+    runtime.server. Inside, self.dispatch is called, passing in the args collected.
+
+- At the moment, payloads travel in TCP frames for security and reliability of the system.

@@ -52,3 +52,27 @@ matrix_multiply  ok        rpc     336.39 µs   local       0.55 µs
 ```
 
 Its clear there is space for optimization
+## Testing on the VMs (NBD + fio)
+
+The scripts in `scripts/` set up and run the NBD test: one server VM and any number of client VMs. Addresses, ports and paths are in `scripts/config.sh`.
+
+One-time setup, as root on each VM (installs git, cargo, and on clients nbd-client, fio and python3; clones and builds; loads the `nbd` driver):
+
+```bash
+scripts/vm_setup.sh server   # on the server VM
+scripts/vm_setup.sh client   # on each client VM
+```
+
+Each test run:
+
+```bash
+scripts/server.sh            # on the server VM: git pull, build, start the server (Ctrl-C to stop)
+```
+
+Then, on one client VM after `git pull`: `scripts/client.sh` (attach `/dev/nbd0`, run fio, detach). Or, from your own machine, run every client at once:
+
+```bash
+scripts/run_clients.sh
+```
+
+fio runs on the raw `/dev/nbd0` with no filesystem, so all clients share the server's one disk and overwrite each other's data. Results are saved to `fio_results/<run>/` and summarized with `scripts/fio_summary.py`.

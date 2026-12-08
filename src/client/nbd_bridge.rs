@@ -1,0 +1,366 @@
+// NBD bridge: lets the Linux kernel use the RPC storage server as a disk.
+//
+//   mkfs / mount / dd -> /dev/nbd0 -> kernel NBD driver
+//       -> (NBD protocol over TCP, from nbd-client) -> this bridge
+//       -> (RPC: read / write / flush) -> storage server
+//
+// To the kernel, this bridge is an NBD server. To the storage server, it's an ordinary RPC client.
+// The storage server doesn't know NBD exists.
+//
+// Protocol: https://github.com/NetworkBlockDevice/nbd/blob/master/doc/proto.md
+// Only the "fixed newstyle" handshake and simple replies are supported, which is all nbd-client needs.
+// Every number on the wire is big-endian.
+//
+// Usage on the client machine:
+//   sudo modprobe nbd
+//   rcp_implementation nbd <server host> <server port> [listen port, default 10809]
+//   sudo nbd-client localhost 10809 /dev/nbd0      (disconnect with: sudo nbd-client -d /dev/nbd0)
+
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+
+use super::rpc_runtime_client::{RpcClient, RpcError};
+use crate::shared_state::MAX_DATA_SIZE;
+
+// The disk's size, sent to the kernel during the handshake. It can't change while connected.
+// The same as the most data the storage server will hold. A multiple of 512, as disks need.
+const DISK_SIZE: u64 = MAX_DATA_SIZE as u64;
+
+// The largest single read or write the bridge accepts. The kernel sends 128 KiB or less by default.
+// Must stay well below the RPC message limit (64 MiB), since a write's bytes may grow when packed.
+const MAX_REQUEST: u32 = 32 * 1024 * 1024;
+
+// The NBD port nbd-client connects to unless told otherwise.
+const DEFAULT_LISTEN_PORT: u16 = 10809;
+
+// ---- Handshake constants ----
+const NBDMAGIC: u64 = 0x4e42444d41474943; // "NBDMAGIC"
+const IHAVEOPT: u64 = 0x49484156454F5054; // "IHAVEOPT": also starts every option the client sends
+const OPTION_REPLY_MAGIC: u64 = 0x0003e889045565a9;
+
+// Handshake flags (server -> client) and client flags (client -> server).
+const FLAG_FIXED_NEWSTYLE: u16 = 1 << 0;
+const FLAG_NO_ZEROES: u16 = 1 << 1;
+const FLAG_C_NO_ZEROES: u32 = 1 << 1;
+
+// Options the client can send. Anything else gets REP_ERR_UNSUP.
+const OPT_EXPORT_NAME: u32 = 1; // the old way to finish the handshake
+const OPT_ABORT: u32 = 2;
+const OPT_INFO: u32 = 6; // like GO, but stays in the handshake afterwards
+const OPT_GO: u32 = 7; // the current way to finish the handshake
+
+// Option reply types.
+const REP_ACK: u32 = 1;
+const REP_INFO: u32 = 3;
+const REP_ERR_UNSUP: u32 = (1 << 31) | 1;
+const INFO_EXPORT: u16 = 0; // REP_INFO payload: the disk's size and transmission flags
+
+// Options longer than this are refused, so a bad length can't make the bridge allocate a lot.
+const MAX_OPTION_LENGTH: u32 = 64 * 1024;
+
+// Transmission flags: what the disk supports. Sent during the handshake.
+const FLAG_HAS_FLAGS: u16 = 1 << 0; // always set
+const FLAG_SEND_FLUSH: u16 = 1 << 2; // the kernel may send CMD_FLUSH
+const TRANSMISSION_FLAGS: u16 = FLAG_HAS_FLAGS | FLAG_SEND_FLUSH;
+
+// ---- Transmission constants ----
+const REQUEST_MAGIC: u32 = 0x25609513;
+const SIMPLE_REPLY_MAGIC: u32 = 0x67446698;
+
+const CMD_READ: u16 = 0;
+const CMD_WRITE: u16 = 1;
+const CMD_DISC: u16 = 2;
+const CMD_FLUSH: u16 = 3;
+
+// Error codes in replies are Linux errno values.
+const EIO: u32 = 5;
+const EINVAL: u32 = 22;
+const ENOSPC: u32 = 28;
+
+pub fn nbd_main(args: &[String]) {
+	let (host, port, listen_port) = match args {
+		[host, port, rest @ ..] if rest.len() <= 1 => {
+			let port = port.parse::<u16>().unwrap_or_else(|_| usage());
+			let listen_port = match rest.first() {
+				Some(p) => p.parse::<u16>().unwrap_or_else(|_| usage()),
+				None => DEFAULT_LISTEN_PORT,
+			};
+			(host.as_str(), port, listen_port)
+		}
+		_ => usage(),
+	};
+
+	let client = match RpcClient::new(host, port) {
+		Ok(client) => client,
+		Err(e) => {
+			eprintln!("error: could not connect to the storage server at {host}:{port}: {e:?}");
+			std::process::exit(1);
+		}
+	};
+
+	// Only this machine can connect: the disk has no password, so it isn't offered to the network.
+	let listener = match TcpListener::bind(("127.0.0.1", listen_port)) {
+		Ok(listener) => listener,
+		Err(e) => {
+			eprintln!("error: could not listen on port {listen_port}: {e}");
+			std::process::exit(1);
+		}
+	};
+	println!("NBD bridge: {} MiB disk on {host}:{port}", DISK_SIZE / (1024 * 1024));
+	println!("listening on 127.0.0.1:{listen_port}; connect with: sudo nbd-client localhost {listen_port} /dev/nbd0");
+
+	// One NBD connection at a time. nbd-client keeps its connection open until the disk is disconnected.
+	for stream in listener.incoming() {
+		let result = stream.and_then(|stream| {
+			let peer = stream.peer_addr()?;
+			println!("connection from {peer}");
+			serve(&client, stream)
+		});
+		match result {
+			Ok(()) => println!("connection closed"),
+			Err(e) => eprintln!("warning: connection ended: {e}"),
+		}
+	}
+}
+
+fn usage() -> ! {
+	eprintln!("usage: rcp_implementation nbd <server host> <server port> [listen port, default {DEFAULT_LISTEN_PORT}]");
+	std::process::exit(1);
+}
+
+// One NBD connection: the handshake, then requests until the client disconnects.
+fn serve(client: &RpcClient, mut stream: TcpStream) -> io::Result<()> {
+	stream.set_nodelay(true)?;
+	if handshake(&mut stream)? {
+		transmission(client, &mut stream)?;
+	}
+	Ok(())
+}
+
+// ---- Handshake ----
+
+// Agrees with the client on which disk to use. Returns true if the client is ready to send
+// requests, false if it gave up (OPT_ABORT).
+fn handshake(stream: &mut TcpStream) -> io::Result<bool> {
+	// Server greeting: the two magic numbers and what this server supports.
+	let mut greeting = Vec::with_capacity(18);
+	greeting.extend_from_slice(&NBDMAGIC.to_be_bytes());
+	greeting.extend_from_slice(&IHAVEOPT.to_be_bytes());
+	greeting.extend_from_slice(&(FLAG_FIXED_NEWSTYLE | FLAG_NO_ZEROES).to_be_bytes());
+	stream.write_all(&greeting)?;
+
+	// The client's flags. NO_ZEROES means: skip 124 padding bytes after OPT_EXPORT_NAME.
+	let client_flags = read_u32(stream)?;
+	let no_zeroes = client_flags & FLAG_C_NO_ZEROES != 0;
+
+	// Options, until one finishes the handshake.
+	loop {
+		if read_u64(stream)? != IHAVEOPT {
+			return Err(invalid("option without IHAVEOPT"));
+		}
+		let option = read_u32(stream)?;
+		let length = read_u32(stream)?;
+		if length > MAX_OPTION_LENGTH {
+			return Err(invalid("option too long"));
+		}
+		let mut data = vec![0u8; length as usize];
+		stream.read_exact(&mut data)?;
+
+		match option {
+			// The old way: the reply is just the size and flags, then requests start.
+			// The export name in data is ignored: there's only one disk.
+			OPT_EXPORT_NAME => {
+				let mut reply = Vec::with_capacity(10 + 124);
+				reply.extend_from_slice(&DISK_SIZE.to_be_bytes());
+				reply.extend_from_slice(&TRANSMISSION_FLAGS.to_be_bytes());
+				if !no_zeroes {
+					reply.extend_from_slice(&[0u8; 124]);
+				}
+				stream.write_all(&reply)?;
+				return Ok(true);
+			}
+			// The current way: describe the disk, acknowledge, and (for GO) start requests.
+			// data holds the export name and which details the client wants; the disk's size
+			// and flags are always sent, so the rest is ignored.
+			OPT_GO | OPT_INFO => {
+				let mut info = Vec::with_capacity(12);
+				info.extend_from_slice(&INFO_EXPORT.to_be_bytes());
+				info.extend_from_slice(&DISK_SIZE.to_be_bytes());
+				info.extend_from_slice(&TRANSMISSION_FLAGS.to_be_bytes());
+				option_reply(stream, option, REP_INFO, &info)?;
+				option_reply(stream, option, REP_ACK, &[])?;
+				if option == OPT_GO {
+					return Ok(true);
+				}
+			}
+			OPT_ABORT => {
+				// The client may already have closed, so a failed reply doesn't matter.
+				let _ = option_reply(stream, option, REP_ACK, &[]);
+				return Ok(false);
+			}
+			// Everything else (structured replies, listing exports, TLS, ...) is unsupported.
+			// Clients fall back to what's offered.
+			_ => option_reply(stream, option, REP_ERR_UNSUP, &[])?,
+		}
+	}
+}
+
+// Option reply: magic, which option it answers, reply type, payload length, payload.
+fn option_reply(stream: &mut TcpStream, option: u32, reply_type: u32, payload: &[u8]) -> io::Result<()> {
+	let mut reply = Vec::with_capacity(20 + payload.len());
+	reply.extend_from_slice(&OPTION_REPLY_MAGIC.to_be_bytes());
+	reply.extend_from_slice(&option.to_be_bytes());
+	reply.extend_from_slice(&reply_type.to_be_bytes());
+	reply.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+	reply.extend_from_slice(payload);
+	stream.write_all(&reply)
+}
+
+// ---- Transmission ----
+
+// One request from the kernel. 28 bytes on the wire, followed by the data for writes.
+struct Request {
+	command: u16,
+	// Chosen by the client; sent back in the reply so it can match replies to requests.
+	cookie: u64,
+	offset: u64,
+	length: u32,
+}
+
+// Handles requests one at a time until the client sends CMD_DISC or closes the connection.
+fn transmission(client: &RpcClient, stream: &mut TcpStream) -> io::Result<()> {
+	loop {
+		let mut header = [0u8; 28];
+		match stream.read_exact(&mut header) {
+			Ok(()) => {}
+			// Closed without CMD_DISC: treat it like one.
+			Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+			Err(e) => return Err(e),
+		}
+		// Layout: magic u32, command flags u16, command u16, cookie u64, offset u64, length u32.
+		// The command flags (like FUA) are ignored: none are offered in TRANSMISSION_FLAGS.
+		if u32::from_be_bytes(header[0..4].try_into().unwrap()) != REQUEST_MAGIC {
+			return Err(invalid("request with the wrong magic"));
+		}
+		let request = Request {
+			command: u16::from_be_bytes(header[6..8].try_into().unwrap()),
+			cookie: u64::from_be_bytes(header[8..16].try_into().unwrap()),
+			offset: u64::from_be_bytes(header[16..24].try_into().unwrap()),
+			length: u32::from_be_bytes(header[24..28].try_into().unwrap()),
+		};
+
+		match request.command {
+			CMD_READ => match nbd_read(client, &request) {
+				Ok(bytes) => simple_reply(stream, request.cookie, 0, &bytes)?,
+				Err(error) => simple_reply(stream, request.cookie, error, &[])?,
+			},
+			CMD_WRITE => {
+				// The data follows the header, and must be read even if the write is refused,
+				// or it would be mistaken for the next request.
+				if request.length > MAX_REQUEST {
+					return Err(invalid("write too large"));
+				}
+				let mut data = vec![0u8; request.length as usize];
+				stream.read_exact(&mut data)?;
+				let error = nbd_write(client, &request, &data).err().unwrap_or(0);
+				simple_reply(stream, request.cookie, error, &[])?;
+			}
+			CMD_FLUSH => {
+				let error = nbd_flush(client).err().unwrap_or(0);
+				simple_reply(stream, request.cookie, error, &[])?;
+			}
+			CMD_DISC => {
+				// No reply. Save what was written before letting go.
+				let _ = nbd_flush(client);
+				return Ok(());
+			}
+			// Trim, write zeroes, etc. aren't offered, so a client shouldn't send them.
+			_ => simple_reply(stream, request.cookie, EINVAL, &[])?,
+		}
+	}
+}
+
+// Simple reply: magic, error (0 = success), the request's cookie, then the data for a successful read.
+fn simple_reply(stream: &mut TcpStream, cookie: u64, error: u32, data: &[u8]) -> io::Result<()> {
+	let mut reply = Vec::with_capacity(16 + data.len());
+	reply.extend_from_slice(&SIMPLE_REPLY_MAGIC.to_be_bytes());
+	reply.extend_from_slice(&error.to_be_bytes());
+	reply.extend_from_slice(&cookie.to_be_bytes());
+	reply.extend_from_slice(data);
+	stream.write_all(&reply)
+}
+
+// ---- NBD commands -> RPC calls ----
+// Each returns the NBD error code to send back if it fails.
+
+// Checks that offset..offset + length is inside the disk and not too big for one call,
+// and returns them as the i32s the RPC functions take.
+fn rpc_range(request: &Request, past_end: u32) -> Result<(i32, i32), u32> {
+	if request.length > MAX_REQUEST {
+		return Err(EINVAL);
+	}
+	let end = request.offset.checked_add(request.length as u64).ok_or(past_end)?;
+	if end > DISK_SIZE {
+		return Err(past_end);
+	}
+	// Both fit: DISK_SIZE is 64 MiB, far below i32::MAX.
+	Ok((request.offset as i32, request.length as i32))
+}
+
+fn nbd_read(client: &RpcClient, request: &Request) -> Result<Box<[u8]>, u32> {
+	let (offset, length) = rpc_range(request, EINVAL)?;
+	let mut bytes: Box<[u8]> = Box::new([]);
+	client.call("read", (offset, length), &mut bytes).map_err(|e| rpc_failed("read", e))?;
+	// The kernel expects exactly length bytes back.
+	if bytes.len() != length as usize {
+		eprintln!("warning: read({offset}, {length}) returned {} bytes", bytes.len());
+		return Err(EIO);
+	}
+	Ok(bytes)
+}
+
+fn nbd_write(client: &RpcClient, request: &Request, data: &[u8]) -> Result<(), u32> {
+	// ENOSPC for a write past the end, as the protocol asks.
+	let (offset, length) = rpc_range(request, ENOSPC)?;
+	let mut written = 0i32;
+	client.call("write", (offset, data), &mut written).map_err(|e| rpc_failed("write", e))?;
+	if written != length {
+		eprintln!("warning: write({offset}, {length} bytes) wrote {written}");
+		return Err(EIO);
+	}
+	Ok(())
+}
+
+fn nbd_flush(client: &RpcClient) -> Result<(), u32> {
+	let mut status = 0i32;
+	client.call("flush", (), &mut status).map_err(|e| rpc_failed("flush", e))?;
+	if status != 0 {
+		eprintln!("warning: flush returned status {status}");
+		return Err(EIO);
+	}
+	Ok(())
+}
+
+// Any RPC failure becomes an I/O error for the kernel.
+fn rpc_failed(name: &str, e: RpcError) -> u32 {
+	eprintln!("warning: RPC {name} failed: {e:?}");
+	EIO
+}
+
+// ---- Reading numbers off the wire ----
+
+fn read_u32(stream: &mut TcpStream) -> io::Result<u32> {
+	let mut bytes = [0u8; 4];
+	stream.read_exact(&mut bytes)?;
+	Ok(u32::from_be_bytes(bytes))
+}
+
+fn read_u64(stream: &mut TcpStream) -> io::Result<u64> {
+	let mut bytes = [0u8; 8];
+	stream.read_exact(&mut bytes)?;
+	Ok(u64::from_be_bytes(bytes))
+}
+
+fn invalid(message: &str) -> io::Error {
+	io::Error::new(io::ErrorKind::InvalidData, message.to_string())
+}

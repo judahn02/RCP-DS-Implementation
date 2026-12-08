@@ -1,6 +1,9 @@
+mod requests;
 mod rpc_runtime_server;
+mod slots;
 use rpc_runtime_server::{RpcServer};
 use crate::functions::{flush, hash_compute, info, matrix_multiply, read, sorted_array, write};
+use crate::shared_state::SharedState;
 use crate::stubs::Param;
 
 use std::time::Instant;
@@ -8,7 +11,7 @@ use std::time::Instant;
 // Stubs: unpack the parameters, call the real function, pack its result.
 // They return None (an error to the sender) if the parameters don't match.
 // Each prints how long the function itself took, not counting packing or the network.
-fn hash_compute_stub(params: &[Param]) -> Option<Box<[Param]>> {
+fn hash_compute_stub(_state: &mut SharedState, params: &[Param]) -> Option<Box<[Param]>> {
     match params {
         [Param::U8s(data)] => {
             let start = Instant::now();
@@ -20,7 +23,7 @@ fn hash_compute_stub(params: &[Param]) -> Option<Box<[Param]>> {
     }
 }
 
-fn sorted_array_stub(params: &[Param]) -> Option<Box<[Param]>> {
+fn sorted_array_stub(_state: &mut SharedState, params: &[Param]) -> Option<Box<[Param]>> {
     match params {
         [Param::I32s(array)] => {
             let start = Instant::now();
@@ -32,7 +35,7 @@ fn sorted_array_stub(params: &[Param]) -> Option<Box<[Param]>> {
     }
 }
 
-fn matrix_multiply_stub(params: &[Param]) -> Option<Box<[Param]>> {
+fn matrix_multiply_stub(_state: &mut SharedState, params: &[Param]) -> Option<Box<[Param]>> {
     match params {
         // Square n x n matrices only: both must hold exactly n * n values.
         [Param::F64s(mat_a), Param::F64s(mat_b), Param::I32(n)] => {
@@ -51,12 +54,13 @@ fn matrix_multiply_stub(params: &[Param]) -> Option<Box<[Param]>> {
 
 // ---- File function stubs ----
 // The parameter checks and packing are done; the logic goes in functions.rs.
+// The thread's state is passed through to the function.
 
-fn read_stub(params: &[Param]) -> Option<Box<[Param]>> {
+fn read_stub(state: &mut SharedState, params: &[Param]) -> Option<Box<[Param]>> {
     match params {
         [Param::I32(offset), Param::I32(length)] => {
             let start = Instant::now();
-            let bytes = read(*offset, *length)?;
+            let bytes = read(state, *offset, *length)?;
             println!("read: {:.2} µs", start.elapsed().as_secs_f64() * 1_000_000.0);
             Some([Param::U8s(bytes)].into())
         }
@@ -64,11 +68,11 @@ fn read_stub(params: &[Param]) -> Option<Box<[Param]>> {
     }
 }
 
-fn write_stub(params: &[Param]) -> Option<Box<[Param]>> {
+fn write_stub(state: &mut SharedState, params: &[Param]) -> Option<Box<[Param]>> {
     match params {
         [Param::I32(offset), Param::U8s(data)] => {
             let start = Instant::now();
-            let written = write(*offset, data)?;
+            let written = write(state, *offset, data)?;
             println!("write: {:.2} µs", start.elapsed().as_secs_f64() * 1_000_000.0);
             Some([Param::I32(written)].into())
         }
@@ -76,11 +80,11 @@ fn write_stub(params: &[Param]) -> Option<Box<[Param]>> {
     }
 }
 
-fn flush_stub(params: &[Param]) -> Option<Box<[Param]>> {
+fn flush_stub(state: &mut SharedState, params: &[Param]) -> Option<Box<[Param]>> {
     match params {
         [] => {
             let start = Instant::now();
-            let status = flush()?;
+            let status = flush(state)?;
             println!("flush: {:.2} µs", start.elapsed().as_secs_f64() * 1_000_000.0);
             Some([Param::I32(status)].into())
         }
@@ -88,11 +92,11 @@ fn flush_stub(params: &[Param]) -> Option<Box<[Param]>> {
     }
 }
 
-fn info_stub(params: &[Param]) -> Option<Box<[Param]>> {
+fn info_stub(state: &mut SharedState, params: &[Param]) -> Option<Box<[Param]>> {
     match params {
         [] => {
             let start = Instant::now();
-            let json = info()?;
+            let json = info(state)?;
             println!("info: {:.2} µs", start.elapsed().as_secs_f64() * 1_000_000.0);
             Some([Param::Chars(json.into())].into())
         }
@@ -107,7 +111,15 @@ pub fn server_main(args: &[String]) {
         std::process::exit(1);
     };
 
-    let mut server = RpcServer::new(port);
+    // Each worker thread gets its own clone of this state (see shared_state.rs).
+    let state = match SharedState::new() {
+        Ok(state) => state,
+        Err(e) => {
+            eprintln!("error: could not load the server's files: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut server = RpcServer::new(port, state);
     // I wanted more potential for server stuff, 
     //.    so this is why I chose to do it this way.
     

@@ -1,10 +1,11 @@
 mod client;
-use client::client_main;
+use client::{client_main, nbd_main};
 
 mod server;
 use server::server_main;
 
 mod functions;
+mod shared_state;
 mod stubs;
 
 use std::env;
@@ -16,8 +17,9 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("client") => client_main(&args[1..]),
         Some("server") => server_main(&args[1..]),
+        Some("nbd") => nbd_main(&args[1..]),
         _ => {
-            eprintln!("usage: rcp_implementation client/server [args...]");
+            eprintln!("usage: rcp_implementation client/server/nbd [args...]");
             process::exit(1);
         }
     }

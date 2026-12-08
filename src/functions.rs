@@ -1,5 +1,7 @@
 // The functions the server provides. The client also runs them locally to check the server's answers.
 
+use crate::shared_state::{DATA_PATH, SharedState};
+
 // SHA-256 over bytes; returns the digest as 64 lowercase hex characters.
 pub fn hash_compute(data: &[u8]) -> [u8; 64] {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -35,34 +37,56 @@ pub fn matrix_multiply(mat_a: &[f64], mat_b: &[f64], n: usize) -> Box<[f64]> {
     result.into_boxed_slice()
 }
 
-// ---- File functions (skeletons) ----
-// Each returns None until it's implemented, or when it fails; the server then sends FAILED to the client.
-// The meaning of the int parameters is not fixed by protocol.json yet: offset and length are placeholders.
+// ---- File functions ----
+// They work on the server's in-memory copy of data.txt (see shared_state.rs), which every
+// worker thread shares; SharedState does the locking. Only flush puts changes on the disk.
+// Each returns None when it fails; the server then sends FAILED to the client.
 
 // protocol: read(int, int) -> byte[*]
-#[allow(unused_variables)]
-pub fn read(offset: i32, length: i32) -> Option<Box<[u8]>> {
-    // TODO: return the requested bytes from the file.
-    None
+// read(offset, length): length bytes starting at byte offset. Bytes past the end of the data
+// come back as zeros, like never-written blocks of a disk.
+// Fails on a negative offset or length, or a range that runs past MAX_DATA_SIZE (64 MiB).
+pub fn read(state: &mut SharedState, offset: i32, length: i32) -> Option<Box<[u8]>> {
+    // try_from fails for negative numbers, which can't be a position or a size.
+    let offset = usize::try_from(offset).ok()?;
+    let length = usize::try_from(length).ok()?;
+    state.read_data(offset, length)
 }
 
 // protocol: write(int, byte[*]) -> int
-#[allow(unused_variables)]
-pub fn write(offset: i32, data: &[u8]) -> Option<i32> {
-    // TODO: write data to the file and return a count or status.
-    None
+// write(offset, data): puts data at byte offset, overwriting what's there and growing the
+// data if needed (a gap past the end is filled with zero bytes). Returns the bytes written.
+// Fails on a negative offset, or if the data would grow past MAX_DATA_SIZE.
+pub fn write(state: &mut SharedState, offset: i32, data: &[u8]) -> Option<i32> {
+    let offset = usize::try_from(offset).ok()?;
+    let written = state.write_data(offset, data)?;
+    i32::try_from(written).ok()
 }
 
 // protocol: flush() -> int
-pub fn flush() -> Option<i32> {
-    // TODO: decide what flush does, then return a status.
-    None
+// Saves the in-memory data to data.txt and waits until the disk has it.
+// Returns 0 when the file is up to date, including when there was nothing new to save.
+// Fails if the file can't be written; the changes then stay in memory for the next flush.
+pub fn flush(state: &mut SharedState) -> Option<i32> {
+    match state.flush_to_disk() {
+        Ok(_) => Some(0),
+        Err(e) => {
+            eprintln!("warning: flush: could not write {DATA_PATH}: {e}");
+            None
+        }
+    }
 }
 
 // protocol: info() -> char[*], the file's metadata as JSON text.
-pub fn info() -> Option<String> {
-    // TODO: build the metadata JSON.
-    None
+// {"file_size": N, "needs_flush": B}
+//   N: the size of the data in bytes, unsaved changes included.
+//   B: true if there are changes a flush hasn't saved to data.txt yet, else false.
+pub fn info(state: &mut SharedState) -> Option<String> {
+    Some(format!(
+        "{{\"file_size\": {}, \"needs_flush\": {}}}",
+        state.data_size(),
+        state.needs_flush(), // a bool prints as true or false, which is valid JSON as is
+    ))
 }
 
 // SHA-256 round constants (FIPS 180-4, section 4.2.2).

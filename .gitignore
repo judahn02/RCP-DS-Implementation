@@ -1,1 +1,11 @@
 /target
+
+# Read/write test output (client) and the server's data files
+results_*.csv
+results_*.png
+data.txt
+metadata.txt
+
+# fio results and bridge log from scripts/client.sh
+fio_results/
+nbd_bridge.log
