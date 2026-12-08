@@ -117,12 +117,11 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     message.extend_from_slice(&bit_len.to_be_bytes());
 
     let mut h = H0;
-    let (blocks, _) = message.as_chunks::<64>();
-    for block in blocks {
+    for block in message.chunks_exact(64) {
         // Message schedule: the block's 16 words, extended to 64.
         let mut w = [0u32; 64];
-        for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes(*word);
+        for (i, word) in block.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes(word.try_into().unwrap());
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -154,8 +153,8 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     }
 
     let mut digest = [0u8; 32];
-    for (bytes, value) in digest.as_chunks_mut::<4>().0.iter_mut().zip(h) {
-        *bytes = value.to_be_bytes();
+    for (bytes, value) in digest.chunks_exact_mut(4).zip(h) {
+        bytes.copy_from_slice(&value.to_be_bytes());
     }
     digest
 }

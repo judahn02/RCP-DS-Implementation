@@ -123,11 +123,12 @@ fn decode(tag: &[u8], data: &[u8]) -> Option<Param> {
 
 // Splits data into W-byte elements; fails if there are leftover bytes.
 fn decode_array<const W: usize, T>(data: &[u8], from_bytes: fn([u8; W]) -> T) -> Option<Box<[T]>> {
-    let (chunks, rest) = data.as_chunks::<W>();
-    if !rest.is_empty() {
+    let chunks = data.chunks_exact(W);
+    if !chunks.remainder().is_empty() {
         return None;
     }
-    Some(chunks.iter().map(|c| from_bytes(*c)).collect())
+    // Each chunk is exactly W bytes, so try_into() can't fail.
+    Some(chunks.map(|c| from_bytes(c.try_into().unwrap())).collect())
 }
 
 // ---- Sending over TCP ----

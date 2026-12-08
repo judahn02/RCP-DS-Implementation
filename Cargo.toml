@@ -2,6 +2,7 @@
 name = "rcp_implementation"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"  # Debian 13 ships Rust 1.85
 
 [dependencies]
 rand = "0.10.3"
