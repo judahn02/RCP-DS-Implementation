@@ -119,6 +119,21 @@ pub fn server_main(args: &[String]) {
             std::process::exit(1);
         }
     };
+    // On Ctrl-C or kill (SIGINT/SIGTERM), save unflushed data before exiting, so restarting
+    // the server to update it doesn't lose writes the clients were already told succeeded.
+    let shutdown_state = state.clone();
+    let handler = ctrlc::set_handler(move || {
+        match shutdown_state.flush_to_disk() {
+            Ok(true) => println!("\nshutting down: saved unflushed data"),
+            Ok(false) => println!("\nshutting down: nothing to save"),
+            Err(e) => eprintln!("\nshutting down: could not save data: {e}"),
+        }
+        std::process::exit(0);
+    });
+    if let Err(e) = handler {
+        eprintln!("warning: unflushed data will be lost on Ctrl-C: {e}");
+    }
+
     let mut server = RpcServer::new(port, state);
     // I wanted more potential for server stuff, 
     //.    so this is why I chose to do it this way.

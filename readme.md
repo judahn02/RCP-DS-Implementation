@@ -76,3 +76,5 @@ scripts/run_clients.sh
 ```
 
 fio runs on the raw `/dev/nbd0` with no filesystem, so all clients share the server's one disk and overwrite each other's data. Results are saved to `fio_results/<run>/` and summarized with `scripts/fio_summary.py`.
+
+For update/test cycles, attach once with `scripts/run_clients.sh attach`, then run `scripts/run_clients.sh fio` as often as you like and `scripts/run_clients.sh detach` at the end. You can restart the server between fio runs while the clients stay attached: on Ctrl-C or `kill` it saves unflushed data first, and each start hands out new request IDs, so leftover requests from before the restart are rejected rather than mixed up. Requests made while the server is down fail with an I/O error. After changing the bridge, run `attach` again; it detaches and reattaches each client.

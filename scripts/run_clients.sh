@@ -2,13 +2,15 @@
 # Run from your own machine to test every client VM at once (CLIENT_IPS in config.sh).
 # Start the server first: ssh root@<server> and run scripts/server.sh there.
 #
-#   scripts/run_clients.sh
+#   scripts/run_clients.sh          attach, run fio, then detach (also on Ctrl-C or failure)
+#   scripts/run_clients.sh attach   git pull, build, restart the bridge and (re)attach /dev/nbd0
+#   scripts/run_clients.sh fio      run fio on the clients that are already attached
+#   scripts/run_clients.sh detach   detach /dev/nbd0 and stop the bridges
 #
-# Steps, each on all clients in parallel:
-#   1. git pull, build, start the bridge and attach /dev/nbd0
-#   2. run fio on every client at the same time (only after all of them are attached)
-#   3. detach and stop the bridges (also on Ctrl-C or failure)
-# Then the fio JSON files are copied to fio_results/<run tag>/ here and summarized.
+# For update/test cycles, attach once and run `fio` as often as you like. Restarting the
+# server in between is fine while fio isn't running. Run `attach` again after changing the
+# bridge (it detaches first). Each step runs on all clients in parallel; fio starts on every
+# client at the same time. The fio JSON files are copied to fio_results/<run tag>/ here and summarized.
 set -uo pipefail
 
 cd "$(dirname "$0")"
@@ -43,31 +45,49 @@ on_all() { # on_all <command>: run it on every client in parallel; fail if any o
 	return "$failed"
 }
 
-cleanup_all() {
+detach_all() {
 	echo "== detaching and stopping the bridges"
-	on_all "$REMOTE_DIR/scripts/client.sh cleanup" || true
+	on_all "$REMOTE_DIR/scripts/client.sh cleanup"
 }
-trap cleanup_all EXIT
 
-echo "== run $tag: server $SERVER_IP:$SERVER_PORT, clients ${clients[*]}"
-echo "== pull, build and attach"
-if ! on_all "cd $REMOTE_DIR && git pull --ff-only && scripts/client.sh prepare"; then
-	echo "== not every client is ready; stopping before fio" >&2
-	exit 1
-fi
+attach_all() {
+	echo "== pull, build and attach"
+	if ! on_all "cd $REMOTE_DIR && git pull --ff-only && scripts/client.sh prepare"; then
+		echo "== not every client is ready" >&2
+		return 1
+	fi
+}
 
-echo "== fio on all clients"
-on_all "RUN_TAG=$tag $REMOTE_DIR/scripts/client.sh fio"
-fio_status=$?
+fio_all() {
+	echo "== fio on all clients (run $tag)"
+	on_all "RUN_TAG=$tag $REMOTE_DIR/scripts/client.sh fio"
+	local fio_status=$?
 
-echo "== copying results to $local_dir"
-for ip in "${clients[@]}"; do
-	scp -q -o BatchMode=yes "$SSH_USER@$ip:$REMOTE_DIR/fio_results/${tag}_*.json" "$local_dir/" \
-		|| echo "!! no results from $ip" >&2
-done
-shopt -s nullglob
-results=("$local_dir"/*.json)
-if (( ${#results[@]} > 0 )); then
-	python3 scripts/fio_summary.py "${results[@]}"
-fi
-exit "$fio_status"
+	echo "== copying results to $local_dir"
+	for ip in "${clients[@]}"; do
+		scp -q -o BatchMode=yes "$SSH_USER@$ip:$REMOTE_DIR/fio_results/${tag}_*.json" "$local_dir/" \
+			|| echo "!! no results from $ip" >&2
+	done
+	shopt -s nullglob
+	local results=("$local_dir"/*.json)
+	if (( ${#results[@]} > 0 )); then
+		python3 scripts/fio_summary.py "${results[@]}"
+	fi
+	return "$fio_status"
+}
+
+echo "== server $SERVER_IP:$SERVER_PORT, clients ${clients[*]}"
+case "${1:-all}" in
+	attach) attach_all ;;
+	fio) fio_all ;;
+	detach) detach_all ;;
+	all)
+		trap 'detach_all || true' EXIT
+		attach_all || exit 1
+		fio_all
+		;;
+	*)
+		echo "usage: $0 [all|attach|fio|detach]" >&2
+		exit 1
+		;;
+esac

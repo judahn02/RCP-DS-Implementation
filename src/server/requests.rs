@@ -16,7 +16,10 @@ pub(super) enum Progress {
 }
 
 pub(super) struct RequestTable {
-    // Atomic so request IDs stay unique when several threads ask at once.
+    // The first ID this server start handed out. Random, so after a restart, heartbeats for
+    // the old server's IDs are rejected instead of picking up some new request's result.
+    first: i32,
+    // The next ID to hand out. Atomic so IDs stay unique when several threads ask at once.
     count: AtomicI32,
     // request ID -> progress. An entry exists from start() until remove().
     progress: Mutex<HashMap<i32, Progress>>,
@@ -24,20 +27,23 @@ pub(super) struct RequestTable {
 
 impl RequestTable {
     pub(super) fn new() -> RequestTable {
+        // Below 2^30, so the IDs have about a billion to go before they could reach i32::MAX.
+        let first = rand::random_range(0..1 << 30);
         RequestTable {
-            count: AtomicI32::new(0),
+            first,
+            count: AtomicI32::new(first),
             progress: Mutex::new(HashMap::new()),
         }
     }
 
-    // Returns the next request ID: 0, 1, 2, ...
+    // Returns the next request ID: first, first + 1, first + 2, ...
     pub(super) fn new_id(&self) -> i32 {
         self.count.fetch_add(1, Ordering::Relaxed)
     }
 
     // True if id is one new_id() has handed out.
     pub(super) fn is_issued(&self, id: i32) -> bool {
-        id >= 0 && id < self.count.load(Ordering::Relaxed)
+        id >= self.first && id < self.count.load(Ordering::Relaxed)
     }
 
     // Marks id as in progress. Returns false if id was already started, so it isn't run twice.
