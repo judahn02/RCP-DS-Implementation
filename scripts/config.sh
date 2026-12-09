@@ -23,3 +23,8 @@ FIO_IODEPTH="${FIO_IODEPTH:-16}"
 # Turn it on per command (TRACE=1 scripts/server.sh, TRACE=1 scripts/run_clients.sh attach) or here.
 TRACE="${TRACE:-0}"
 TRACE_DIR="${TRACE_DIR:-/dev/shm}"
+
+# Reaching the VMs through a jump host (used by scripts/fetch_trace.sh). SSH_KEY is used for both
+# the jump host and the VM.
+JUMP_HOST="${JUMP_HOST:-judah@theserver2}"
+SSH_KEY="${SSH_KEY:-/home/judah/.ssh/Borrowed_Private_Keys/LapTop-HP-OG}"

@@ -18,6 +18,12 @@ In a second terminal, run the client:
 cargo run --release -- client localhost 8080
 ```
 
+The test fills all 256 MiB of the server's data, and the client and the server each keep a copy of it, so it needs about 600 MB of free memory. On a machine short on memory, `size=<MiB>` fills and tests only that much (16 MiB here):
+
+```bash
+cargo run --release -- client localhost 8080 size=16
+```
+
 ### Batch of clients
 
 To run a batch of clients at the same time (change the `10` if you don't want to use 10):

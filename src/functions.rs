@@ -45,7 +45,7 @@ pub fn matrix_multiply(mat_a: &[f64], mat_b: &[f64], n: usize) -> Box<[f64]> {
 // protocol: read(int, int) -> byte[*]
 // read(offset, length): length bytes starting at byte offset. Bytes past the end of the data
 // come back as zeros, like never-written blocks of a disk.
-// Fails on a negative offset or length, or a range that runs past MAX_DATA_SIZE (64 MiB).
+// Fails on a negative offset or length, or a range that runs past MAX_DATA_SIZE (256 MiB).
 pub fn read(state: &mut SharedState, offset: i32, length: i32) -> Option<Box<[u8]>> {
     // try_from fails for negative numbers, which can't be a position or a size.
     let offset = usize::try_from(offset).ok()?;

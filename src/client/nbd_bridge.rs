@@ -358,7 +358,7 @@ fn rpc_range(request: &Request, past_end: u32) -> Result<(i32, i32), u32> {
 	if end > DISK_SIZE {
 		return Err(past_end);
 	}
-	// Both fit: DISK_SIZE is 64 MiB, far below i32::MAX.
+	// Both fit: DISK_SIZE (256 MiB) is far below i32::MAX.
 	Ok((request.offset as i32, request.length as i32))
 }
 

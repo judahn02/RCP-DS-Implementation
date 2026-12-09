@@ -25,8 +25,11 @@ pub use nbd_bridge::nbd_main;
 // ---- Read/write test settings ----
 // How many reads and writes to time, together.
 const ITERATIONS: usize = 1000;
-// The size of the server's data, filled before the test. Matches the server's MAX_DATA_SIZE.
-const FILE_SIZE: usize = 64 * 1024 * 1024;
+// The size of the server's data, filled before the test: the most the server holds.
+// size=<MiB> on the command line fills less, for a quick run on a machine short on memory
+// (the client and the server each keep a copy of it).
+const FILE_SIZE: usize = crate::shared_state::MAX_DATA_SIZE;
+const MIB: usize = 1024 * 1024;
 // The largest single read or write. 32 MiB always fits in one 64 MiB message,
 // even if every byte needs escaping (see stubs.rs).
 const MAX_IO_SIZE: usize = 32 * 1024 * 1024;
@@ -39,7 +42,7 @@ const FILL_CHUNK: usize = 1024 * 1024;
 
 
 pub fn client_main(args: &[String]) {
-    // Checks and expects: client <host> <port> [old] [seed] [zipf | uniform]
+    // Checks and expects: client <host> <port> [old] [seed] [zipf | uniform] [size=<MiB>]
 	let (host, port) = match args {
 		[host, port, ..] if !host.is_empty() => match port.parse::<u16>() {
 			Ok(port) => (host.as_str(), port),
@@ -61,22 +64,35 @@ pub fn client_main(args: &[String]) {
 	};
 
 	// After the port, in any order: "old" runs the original function tests instead;
-	// a number is the seed (random if left out); "zipf" or "uniform" picks the sizes (zipf if left out).
+	// a number is the seed (random if left out); "zipf" or "uniform" picks the sizes (zipf if left out);
+	// size=<MiB> fills only that much of the data (all FILE_SIZE bytes if left out).
 	let mut old = false;
 	let mut seed = None;
 	let mut sizes = SizeKind::Zipf;
+	let mut file_size = FILE_SIZE;
 	for arg in &args[2..] {
 		match arg.as_str() {
 			"old" => old = true,
 			"zipf" => sizes = SizeKind::Zipf,
 			"uniform" => sizes = SizeKind::Uniform,
-			number => seed = Some(number.parse::<u64>().unwrap_or_else(|_| usage())),
+			other => match other.strip_prefix("size=") {
+				Some(mib) => {
+					file_size = match mib.parse::<usize>() {
+						Ok(mib) if (1..=FILE_SIZE / MIB).contains(&mib) => mib * MIB,
+						_ => {
+							eprintln!("error: size=<MiB> must be from 1 to {}, got '{mib}'", FILE_SIZE / MIB);
+							std::process::exit(1);
+						}
+					}
+				}
+				None => seed = Some(other.parse::<u64>().unwrap_or_else(|_| usage())),
+			},
 		}
 	}
 	let passed = if old {
 		old_test(&client)
 	} else {
-		rw_test(&client, seed.unwrap_or_else(|| rand::rng().random()), sizes)
+		rw_test(&client, seed.unwrap_or_else(|| rand::rng().random()), sizes, file_size)
 	};
 	if !passed {
 		std::process::exit(1);
@@ -84,7 +100,7 @@ pub fn client_main(args: &[String]) {
 }
 
 fn usage() -> ! {
-	eprintln!("usage: rcp_implementation client <host> <port> [old] [seed] [zipf | uniform]");
+	eprintln!("usage: rcp_implementation client <host> <port> [old] [seed] [zipf | uniform] [size=<MiB>]");
 	std::process::exit(1);
 }
 
@@ -144,7 +160,8 @@ impl Distribution<usize> for SizeDistribution {
 // Every read is checked against a local copy of what the data should be.
 // Single client only: another client writing at the same time would make the check fail.
 // Returns true if nothing failed and every result matched.
-fn rw_test(client: &RpcClient, seed: u64, kind: SizeKind) -> bool {
+// file_size is how much of the data to fill and use: FILE_SIZE unless size=<MiB> was given.
+fn rw_test(client: &RpcClient, seed: u64, kind: SizeKind, file_size: usize) -> bool {
 	// Print the seed first, so a run can be repeated exactly with: client <host> <port> <seed> <sizes>
 	println!("seed {seed}, {} sizes", kind.name());
 	let mut rng = StdRng::seed_from_u64(seed);
@@ -153,8 +170,8 @@ fn rw_test(client: &RpcClient, seed: u64, kind: SizeKind) -> bool {
 	let read_sizes = SizeDistribution::new(kind);
 	let write_sizes = SizeDistribution::new(kind);
 
-	let Some(mut expected) = fill(client, &mut rng) else { return false };
-	println!("filled and flushed {FILE_SIZE} bytes; running {ITERATIONS} operations");
+	let Some(mut expected) = fill(client, &mut rng, file_size) else { return false };
+	println!("filled and flushed {file_size} bytes; running {ITERATIONS} operations");
 
 	let results = run_ops(client, &mut rng, &mut expected, &read_sizes, &write_sizes);
 	let passed = results.report();
@@ -168,10 +185,11 @@ fn rw_test(client: &RpcClient, seed: u64, kind: SizeKind) -> bool {
 	passed
 }
 
-// Fills the server's data with FILE_SIZE random bytes, flushes it to disk, and checks info.
+// Fills the first file_size bytes of the server's data with random bytes, flushes it to disk,
+// and checks info.
 // Returns the bytes, as the local copy the reads are checked against. None if any step fails.
-fn fill(client: &RpcClient, rng: &mut StdRng) -> Option<Vec<u8>> {
-	let mut expected = vec![0u8; FILE_SIZE];
+fn fill(client: &RpcClient, rng: &mut StdRng, file_size: usize) -> Option<Vec<u8>> {
+	let mut expected = vec![0u8; file_size];
 	rng.fill(&mut expected[..]);
 
 	for (i, chunk) in expected.chunks(FILL_CHUNK).enumerate() {
@@ -198,9 +216,13 @@ fn fill(client: &RpcClient, rng: &mut StdRng) -> Option<Vec<u8>> {
 		eprintln!("error: fill: info failed: {e:?}");
 		return None;
 	}
-	let want = format!("{{\"file_size\": {FILE_SIZE}, \"needs_flush\": false}}");
-	if info != want {
-		eprintln!("error: fill: info returned {info}, expected {want}");
+	// The server's data can be bigger than what was filled (with size=, after a bigger run).
+	let server_size = info
+		.strip_prefix("{\"file_size\": ")
+		.and_then(|rest| rest.strip_suffix(", \"needs_flush\": false}"))
+		.and_then(|n| n.parse::<usize>().ok());
+	if !server_size.is_some_and(|n| n >= file_size) {
+		eprintln!("error: fill: info returned {info}, expected file_size of at least {file_size} and needs_flush false");
 		return None;
 	}
 	Some(expected)
@@ -253,9 +275,9 @@ fn run_ops(
 
 	for _ in 0..ITERATIONS {
 		if rng.random_bool(READ_CHANCE) {
-			// Read: offset is picked so offset + length stays inside the data.
-			let length = read_sizes.sample(rng).min(MAX_IO_SIZE);
-			let offset = rng.random_range(0..=FILE_SIZE - length);
+			// Read: offset is picked so offset + length stays inside the filled part.
+			let length = read_sizes.sample(rng).min(MAX_IO_SIZE).min(expected.len());
+			let offset = rng.random_range(0..=expected.len() - length);
 			let mut bytes: Box<[u8]> = Box::new([]);
 
 			let start = Instant::now();
@@ -276,9 +298,9 @@ fn run_ops(
 				}
 			}
 		} else {
-			// Write: random bytes, at an offset where they fit inside the data.
-			let length = write_sizes.sample(rng).min(MAX_IO_SIZE);
-			let offset = rng.random_range(0..=FILE_SIZE - length);
+			// Write: random bytes, at an offset where they fit inside the filled part.
+			let length = write_sizes.sample(rng).min(MAX_IO_SIZE).min(expected.len());
+			let offset = rng.random_range(0..=expected.len() - length);
 			let mut data = vec![0u8; length];
 			rng.fill(&mut data[..]);
 			let mut written = 0i32;

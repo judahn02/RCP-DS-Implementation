@@ -64,6 +64,24 @@ Check with `chronyc sources` (the `PHC0` line should be marked `*`) and `chronyc
 
 ### Running a traced test
 
+Through the jump host (`JUMP_HOST` and `SSH_KEY` in `scripts/config.sh`), with the server and one client, one command does all of it:
+
+```bash
+FIO_RUNTIME=120 scripts/run_traced_test.sh <tag>
+```
+
+It does the following:
+1. Clears the old trace files.
+2. Starts the server with tracing.
+3. Attaches the client, runs fio and detaches.
+4. Stops the server.
+5. Copies everything to `traces/<tag>/` and `fio_results/<tag>/` (with `scripts/fetch_trace.sh`).
+6. Prints the report.
+
+The server must not already be running. A run makes about 325 bytes of trace and fio logs per request, about 4 MB per minute at the first run's 214 requests/s.
+
+Without the jump host, step by step:
+
 1. Server VM: `TRACE=1 scripts/server.sh`
 2. Here: `TRACE=1 scripts/run_clients.sh attach`, then `TRACE=1 scripts/run_clients.sh fio` (fio also writes per-I/O logs, copied back to `fio_results/<run>/`), then `scripts/run_clients.sh detach`.
 3. Here, a second or more after the run: `scripts/collect_traces.sh` copies the trace files and a chrony snapshot from every VM to `traces/<time>/<vm ip>/`. The snapshot is taken at collection time, so collect soon after the run.
@@ -73,7 +91,7 @@ Check with `chronyc sources` (the `PHC0` line should be marked `*`) and `chronyc
    - the clock check for each client, next to its bound;
    - the side metric.
 
-   It saves `trace_stacked.png`: the mean time in each of metrics 1–5, stacked, with reads and writes in side-by-side panels. Each panel has its own scale (µs or ms) because their totals can differ a lot, so compare the panels by the total printed above each bar, not by bar height. The legend notes each client's clock bound, which applies to metrics 1 and 4. Options:
+   It saves `trace_stacked.png`: the mean time in each of metrics 1–5, stacked, with one panel per fio job: `randread`, `randwrite`, and `randrw-50-50` with a read and a write column. The jobs run one after another, so each request is assigned to a job by when it happened. It also prints the same means as a table. Each panel has its own scale (µs or ms), so compare panels by the total printed above each bar, not by bar height. The legend notes each client's clock bound, which applies to metrics 1 and 4. Without fio logs, the plot has one panel for reads and one for writes. Options:
    - `--csv` saves the joined table;
    - `--dump <file>.bin` prints one trace file as CSV.
 

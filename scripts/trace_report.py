@@ -10,8 +10,9 @@ latency logs (*_lat.N.log), or folders, which are searched for both. For example
   python3 scripts/trace_report.py traces/<time>/ fio_results/<run>/
 
 Prints metrics 1-5 per operation, a clock check, and (with fio logs) the side metric.
-Saves trace_stacked.png (needs matplotlib): the mean of each metric, stacked, with reads and
-writes in separate panels, each on its own scale. With --csv it also saves the joined table, into --out (default: the first folder given, or the current folder).
+Saves trace_stacked.png (needs matplotlib): the mean of each metric, stacked. With fio logs, one
+panel per fio job (randread, randwrite, and the randrw-50-50 mix with a read and a write column),
+each on its own scale; without them, one panel for reads and one for writes. With --csv it also saves the joined table, into --out (default: the first folder given, or the current folder).
 
 Clock bounds: chrony_tracking.txt (and chrony_sourcestats.txt) next to a trace file, as saved by
 collect_traces.sh, give that VM's clock error bound. A bridge's bound plus the server's bound is
@@ -28,6 +29,7 @@ Side metric: fio latency - (B5 - B1) summed over the bridge requests that made u
 """
 import argparse
 import csv
+import json
 import re
 import struct
 import sys
@@ -143,6 +145,43 @@ def collect(paths):
     return bins, logs
 
 
+def fio_jobs(logs):
+    """The fio jobs, from the per-I/O logs (fio numbers them: <name>_lat.<job>.log) and, for their
+    names, the fio JSON next to them. The jobs run one after another (stonewall), so each one's
+    time window says which bridge requests it made. Returns a list of dicts sorted by job number:
+    num, name, start and end (ns)."""
+    windows = {}
+    for p in logs:
+        m = re.search(r"_lat\.(\d+)\.log$", p.name)
+        rows = read_fio_log(p)
+        if not m or not len(rows):
+            continue
+        num = int(m.group(1))
+        start = int((rows[:, 0] * 1_000_000 - rows[:, 1]).min())
+        end = int(rows[:, 0].max() * 1_000_000)
+        old = windows.get(num)  # several clients: the same job number in each client's logs
+        windows[num] = (min(start, old[0]), max(end, old[1])) if old else (start, end)
+    names = {}
+    for folder in dict.fromkeys(p.parent for p in logs):
+        for j in sorted(folder.glob("*.json")):
+            try:
+                for num, job in enumerate(json.loads(j.read_text())["jobs"], 1):
+                    names.setdefault(num, job["jobname"])
+            except (ValueError, KeyError, TypeError):
+                pass
+    return [{"num": n, "name": names.get(n, f"job {n}"), "start": w[0], "end": w[1]}
+            for n, w in sorted(windows.items())]
+
+
+def assign_jobs(b0, jobs):
+    """For each bridge request (by B0, when the bridge read it), the index in jobs of the fio job
+    that made it, or -1. fio's times are whole milliseconds, hence the 2 ms of slack."""
+    out = np.full(len(b0), -1, dtype=np.int64)
+    for i, job in enumerate(jobs):
+        out[(b0 >= job["start"] - 2_000_000) & (b0 <= job["end"] + 2_000_000)] = i
+    return out
+
+
 def pct(values, q):
     return float(np.percentile(values, q)) if len(values) else float("nan")
 
@@ -240,31 +279,48 @@ def pyplot():
         return None
 
 
-def plot_stacked(plt, t, out_dir, clients, bounds, sigmas):
-    """Mean time in each of metrics 1-5, stacked: reads and writes side by side, each on its own
-    scale, since their totals can differ a lot. The legend notes each client's clock bound
-    (bounds/sigmas in ns, None when unknown), which applies to metrics 1 and 4, the two that use
-    both VMs' clocks."""
-    ops = [op for op in (0, 1) if (t["op"] == op).any()]  # read, write
-    if not ops:
+def plot_stacked(plt, t, out_dir, clients, bounds, sigmas, jobs):
+    """Mean time in each of metrics 1-5, stacked. With fio logs, one panel per fio job, showing
+    the operations that job made (randrw-50-50: a read and a write column). Without them, one panel
+    for reads and one for writes. Each panel has its own scale, since totals can differ a lot.
+    The legend notes each client's clock bound (bounds/sigmas in ns, None when unknown), which
+    applies to metrics 1 and 4, the two that use both VMs' clocks."""
+    panels = []  # (title, [(op, mask)])
+    if jobs:
+        for i, job in enumerate(jobs):
+            in_job = t["job"] == i
+            # Leave out an operation the job barely made (e.g. a stray read at a job boundary).
+            cols = [(op, in_job & (t["op"] == op)) for op in (0, 1)]
+            cols = [(op, m) for op, m in cols if m.sum() >= max(1, 0.01 * in_job.sum())]
+            if cols:
+                panels.append((job["name"], cols))
+    else:
+        panels = [(OPS[op], [(op, t["op"] == op)]) for op in (0, 1) if (t["op"] == op).any()]
+    if not panels:
         return None
-    fig, axes = plt.subplots(1, len(ops), figsize=(3 + 2.6 * len(ops), 5), squeeze=False)
+
+    widths = [len(cols) for _, cols in panels]
+    fig, axes = plt.subplots(1, len(panels), figsize=(3 + 2.2 * sum(widths), 5), squeeze=False,
+                             gridspec_kw={"width_ratios": widths})
     bars = []
-    for ax, op in zip(axes[0], ops):
-        mask = t["op"] == op
-        means = [t[m][mask].mean() for m in METRICS]
-        unit, scale = ("ms", 1e6) if sum(means) >= 1e6 else ("us", 1e3)
-        bottom = 0.0
-        for v, c in zip(means, COLORS):
-            bar = ax.bar(0, v / scale, bottom=bottom, color=c, width=0.55)
-            if len(bars) < len(METRICS):  # one handle per stage for the legend
-                bars.append(bar)
-            bottom += v / scale
-        ax.text(0, bottom, f"{bottom:.2f} {unit}", ha="center", va="bottom", fontsize=9)
-        ax.set_xticks([0], [f"{OPS[op]}\n(n={int(mask.sum())})"])
-        ax.set_xlim(-0.6, 0.6)
-        ax.set_ylim(0, bottom * 1.08)
+    for ax, (title, cols) in zip(axes[0], panels):
+        means = [[t[m][mask].mean() for m in METRICS] for _, mask in cols]
+        unit, scale = ("ms", 1e6) if max(map(sum, means)) >= 1e6 else ("us", 1e3)
+        top = 0.0
+        for x, col in enumerate(means):
+            bottom = 0.0
+            for v, c in zip(col, COLORS):
+                bar = ax.bar(x, v / scale, bottom=bottom, color=c, width=0.55)
+                if len(bars) < len(METRICS):  # one handle per stage for the legend
+                    bars.append(bar)
+                bottom += v / scale
+            ax.text(x, bottom, f"{bottom:.2f} {unit}", ha="center", va="bottom", fontsize=9)
+            top = max(top, bottom)
+        ax.set_xticks(range(len(cols)), [f"{OPS[op]}\n(n={int(mask.sum())})" for op, mask in cols])
+        ax.set_xlim(-0.6, len(cols) - 0.4)
+        ax.set_ylim(0, top * 1.08)
         ax.set_ylabel(f"mean time ({unit})")
+        ax.set_title(title, fontsize=10)
     fig.suptitle("Where a request's time goes (mean of each stage)")
 
     # Legend: the stages top to bottom, as stacked, then the clock bounds.
@@ -335,8 +391,12 @@ def main():
         name = "server" if kind == SERVER_KIND else "bridge"
         note = f", {dropped} DROPPED" if dropped else ""
         print(f"{p}: {name}, {len(records)} records{note}")
-    if not bridges or not servers:
-        sys.exit("need at least one bridge trace and one server trace")
+    if not servers:
+        sys.exit("no server trace (rcp_server_*.bin) found: copy it from the server VM too, "
+                 "e.g. scripts/fetch_trace.sh TAG <server ip>")
+    if not bridges:
+        sys.exit("no bridge trace (rcp_bridge_*.bin) found: copy it from the client VM, "
+                 "e.g. scripts/fetch_trace.sh TAG <client ip>")
     # One client per folder (collect_traces.sh makes one per VM, named by its IP).
     client_dirs = list(dict.fromkeys(bridge_dirs))
     clients = [d.name for d in client_dirs]
@@ -359,6 +419,8 @@ def main():
     print(f"\n{len(t['op'])} requests joined (of {len(bridge)} bridge records)")
     if len(t["op"]) == 0:
         sys.exit("no bridge request matched a server request: are these traces from the same run?")
+    jobs = fio_jobs(logs)
+    t["job"] = assign_jobs(t["B0"], jobs)
 
     header = f"  {'metric':<12}{'mean':>10}{'p50':>10}{'p99':>10}{'p99.9':>10}{'min':>10}{'max':>10}"
     for op, name in OPS.items():
@@ -374,6 +436,20 @@ def main():
         print(stats_line("before B1", (t["B1"] - t["B0"])[mask]))
         print(stats_line("after B5", (t["B6"] - t["B5"])[mask]))
 
+    # Means per fio job: the numbers in the plot.
+    if jobs:
+        print(f"\nmeans per fio job (us; the plot's numbers)")
+        print(f"  {'job':<16}{'op':<7}{'n':>7}" + "".join(f"{m:>11}" for m in METRICS + ["total"]))
+        for i, job in enumerate(jobs):
+            for op in (0, 1):
+                mask = (t["job"] == i) & (t["op"] == op)
+                if mask.any():
+                    print(f"  {job['name']:<16}{OPS[op]:<7}{int(mask.sum()):>7}"
+                          + "".join(f"{t[m][mask].mean() / 1000:>11.1f}" for m in METRICS + ["total"]))
+        outside = int((t["job"] < 0).sum())
+        if outside:
+            print(f"  ({outside} requests fell outside every job's time window)")
+
     # Clock bounds from chrony. A bridge's error and the server's add up in metrics 1 and 4.
     server_clock = [c for c in map(read_chrony, dict.fromkeys(server_dirs)) if c]
     server_clock = max(server_clock, key=lambda c: c["bound"]) if server_clock else None
@@ -388,7 +464,7 @@ def main():
             bounds.append(None)
             sigmas.append(None)
 
-    print("\nclock bounds (chrony snapshot from collect_traces.sh)")
+    print("\nclock bounds (chrony snapshot taken when the traces were copied)")
     if server_clock:
         print(f"  server: bound {fmt_us(server_clock['bound'])}, 3 sigma {fmt_us(server_clock['sigma3'])}")
     else:
@@ -438,18 +514,19 @@ def main():
     saved = []
     plt = pyplot()
     if plt:
-        path = plot_stacked(plt, t, out_dir, clients, bounds, sigmas)
+        path = plot_stacked(plt, t, out_dir, clients, bounds, sigmas, jobs)
         if path:
             saved.append(path)
     if args.csv:
         path = out_dir / "trace_joined.csv"
-        cols = ["req_id", "client", "op", "offset", "length", "heartbeats", "error"] + [f"B{i}" for i in range(7)] \
+        cols = ["req_id", "client", "job", "op", "offset", "length", "heartbeats", "error"] + [f"B{i}" for i in range(7)] \
             + [f"S{k}" for k in (S1, S2, S3, S4, S5)] + METRICS + ["total"]
         with open(path, "w", newline="") as f:
             w = csv.writer(f)
             w.writerow(cols)
+            names = {"client": lambda v: clients[v], "job": lambda v: jobs[v]["name"] if v >= 0 else ""}
             for i in range(len(t["op"])):
-                w.writerow([clients[t[c][i]] if c == "client" else int(t[c][i]) for c in cols])
+                w.writerow([names[c](t[c][i]) if c in names else int(t[c][i]) for c in cols])
         saved.append(path)
     for p in saved:
         print(f"saved {p}")

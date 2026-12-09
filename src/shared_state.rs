@@ -18,8 +18,10 @@ pub const METADATA_PATH: &str = "metadata.txt";
 pub const DATA_PATH: &str = "data.txt";
 
 // The in-memory data may not grow past this, so one bad write offset can't make the server
-// allocate gigabytes. 64 MiB, the same as the largest message the server accepts.
-pub const MAX_DATA_SIZE: usize = 64 * 1024 * 1024;
+// allocate gigabytes. It is also the NBD disk's size (nbd_bridge.rs). 256 MiB: big enough that
+// fio's random I/Os rarely collide, and well below i32::MAX, since offsets travel as i32.
+// It can be bigger than one message (stubs.rs MAX_MESSAGE): no single read or write moves it all.
+pub const MAX_DATA_SIZE: usize = 256 * 1024 * 1024;
 
 // TODO: remove this allow once something uses the lock table and metadata.
 #[allow(dead_code)]
