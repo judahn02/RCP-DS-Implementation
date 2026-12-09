@@ -137,6 +137,10 @@ on "$SERVER_IP" "
 			sleep 0.2; sed -n \"\$((shown + 1)),\\\$p\" $server_log | sed 's/^/  server log: /'
 			echo 'the server is listening on port $SERVER_PORT'; exit 0
 		fi
+		if $OTHER_LISTENING 'sport = :$SERVER_PORT' | grep -q .; then
+			echo '!! the server is listening on port $SERVER_PORT, but not over $TRANSPORT: it was built'
+			echo '!! for the other transport. Check that the server VM has the latest scripts.'; exit 1
+		fi
 		(( i % 20 == 0 )) && echo \"  still waiting for the server (\$((i / 2)) s)\"
 		sleep 0.5
 	done

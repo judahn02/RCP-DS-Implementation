@@ -15,12 +15,12 @@ NBD_DEV="${NBD_DEV:-/dev/nbd0}"
 #   TRANSPORT=udp scripts/run_clients.sh            from here (or scripts/run_traced_test.sh udp)
 # With udp the server's workers also use UDP ports SERVER_PORT+1 to SERVER_PORT+32.
 TRANSPORT="${TRANSPORT:-tcp}"
-# Sets CARGO_FEATURES (the cargo build flags) and LISTENING (an ss command that lists the server's
-# listening sockets) from TRANSPORT. Call it again after changing TRANSPORT.
+# Sets CARGO_FEATURES (the cargo build flags), LISTENING (an ss command that lists the server's
+# listening sockets) and OTHER_LISTENING (the same for the other transport) from TRANSPORT. Call it again after changing TRANSPORT.
 transport_settings() {
 	case "$TRANSPORT" in
-		tcp) CARGO_FEATURES=(); LISTENING="ss -ltnH" ;;
-		udp) CARGO_FEATURES=(--features udp); LISTENING="ss -lunH" ;;
+		tcp) CARGO_FEATURES=(); LISTENING="ss -ltnH"; OTHER_LISTENING="ss -lunH" ;;
+		udp) CARGO_FEATURES=(--features udp); LISTENING="ss -lunH"; OTHER_LISTENING="ss -ltnH" ;;
 		*) echo "TRANSPORT must be tcp or udp, not '$TRANSPORT'" >&2; exit 1 ;;
 	esac
 }

@@ -5,11 +5,17 @@
 # TRANSPORT=udp (see config.sh) builds and runs the UDP server instead of the TCP one.
 set -euo pipefail
 
-cd "$(dirname "$0")"
-source ./config.sh
-cd ..
+cd "$(dirname "$0")/.."
 
-git pull --ff-only
+# Pull first, then start this script again from the pulled copy. Bash keeps running the version
+# of a script (and of config.sh) it started with, so without this a pull that changes them only
+# takes effect on the next run. RCP_PULLED stops it from pulling a second time.
+if [[ -z "${RCP_PULLED:-}" ]]; then
+	git pull --ff-only
+	RCP_PULLED=1 exec scripts/server.sh "$@"
+fi
+source scripts/config.sh
+
 echo "building the server with TRANSPORT=$TRANSPORT"
 cargo build --release "${CARGO_FEATURES[@]}"
 args=(server "$SERVER_PORT")
