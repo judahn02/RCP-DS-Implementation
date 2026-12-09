@@ -16,6 +16,10 @@ REPO_URL="${REPO_URL:-https://github.com/judahn02/RCP-DS-Implementation.git}"
 # fio: seconds per job (there are 3 jobs, so a full run takes about 3x this) and queue depth.
 FIO_RUNTIME="${FIO_RUNTIME:-30}"
 FIO_IODEPTH="${FIO_IODEPTH:-16}"
+# FIO_NORANDOMMAP=1 adds norandommap=1 to the fio jobs. By default fio's random map makes each pass
+# touch every block once, and it shortens an I/O that would overlap blocks already used, which
+# skews the sizes small. With norandommap the sizes stay uniform (some blocks are hit twice a pass).
+FIO_NORANDOMMAP="${FIO_NORANDOMMAP:-0}"
 
 # Request timeline tracing (see testing.md). With TRACE=1, the server and the bridges record a
 # trace file in TRACE_DIR, and fio logs every I/O. TRACE_DIR is in RAM, so trace writes never touch

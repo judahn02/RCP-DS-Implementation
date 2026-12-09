@@ -2,10 +2,12 @@
 # Run from your own machine: one complete traced test with the server and one client, reached
 # through the jump host (JUMP_HOST and SSH_KEY in config.sh).
 #
-#   scripts/run_traced_test.sh [TAG]
+#   scripts/run_traced_test.sh [TAG] [norandommap]
 #   FIO_RUNTIME=120 scripts/run_traced_test.sh long1      seconds per fio job (3 jobs)
+#   FIO_RUNTIME=90 scripts/run_traced_test.sh traced4 norandommap
 #
-# TAG names the run (default: the time). Steps:
+# TAG names the run (default: the time). norandommap adds norandommap=1 to the fio jobs, so the
+# I/O sizes stay uniform (see FIO_NORANDOMMAP in config.sh). Steps:
 #   1. clear old trace files (TRACE_DIR/rcp_*.bin) on the server and the client
 #   2. server: git pull, build, start the server with tracing in the background
 #   3. client: git pull, build, start the bridge with tracing, attach the disk, run fio, detach
@@ -21,7 +23,24 @@ cd "$(dirname "$0")"
 source ./config.sh
 cd ..
 
-tag="${1:-$(date +%Y%m%d-%H%M%S)}"
+tag=""
+for arg in "$@"; do
+	case "$arg" in
+		norandommap) FIO_NORANDOMMAP=1 ;;
+		-*)
+			echo "usage: $0 [TAG] [norandommap]" >&2
+			exit 1
+			;;
+		*)
+			if [[ -n "$tag" ]]; then
+				echo "usage: $0 [TAG] [norandommap]  (got two tags: '$tag' and '$arg')" >&2
+				exit 1
+			fi
+			tag="$arg"
+			;;
+	esac
+done
+tag="${tag:-$(date +%Y%m%d-%H%M%S)}"
 read -ra clients <<< "$CLIENT_IPS"
 client="${clients[0]}"
 opts=(-i "$SSH_KEY" -o "ProxyCommand=ssh -i $SSH_KEY -W %h:%p $JUMP_HOST" -o ConnectTimeout=10
@@ -75,7 +94,9 @@ if [[ -e "traces/$tag" || -e "fio_results/$tag" ]]; then
 	trap - EXIT
 	exit 1
 fi
-step "traced test '$tag': server $SERVER_IP, client $client, fio ${FIO_RUNTIME}s x 3 jobs"
+fio_note=""
+[[ "$FIO_NORANDOMMAP" == 1 ]] && fio_note=", norandommap"
+step "traced test '$tag': server $SERVER_IP, client $client, fio ${FIO_RUNTIME}s x 3 jobs$fio_note"
 
 step "1. clearing old trace files"
 on "$SERVER_IP" "rm -f $TRACE_DIR/rcp_*.bin" || exit 1
@@ -123,7 +144,7 @@ step "3. client: build, start the bridge, attach the disk"
 on "$client" "cd $REMOTE_DIR && TRACE=1 scripts/client.sh prepare" || exit 1
 step "3. client: fio, 3 jobs x ${FIO_RUNTIME}s, should finish about $(date -d "+$((3 * FIO_RUNTIME + 5)) seconds" +%T)"
 on "$client" "cd $REMOTE_DIR && TRACE=1 RUN_TAG=$tag FIO_RUNTIME=$FIO_RUNTIME FIO_IODEPTH=$FIO_IODEPTH \
-	scripts/client.sh fio" || exit 1
+	FIO_NORANDOMMAP=$FIO_NORANDOMMAP scripts/client.sh fio" || exit 1
 step "3. client: detach the disk and stop the bridge"
 on "$client" "cd $REMOTE_DIR && scripts/client.sh cleanup" || exit 1
 

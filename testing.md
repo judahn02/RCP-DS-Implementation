@@ -78,7 +78,7 @@ It does the following:
 5. Copies everything to `traces/<tag>/` and `fio_results/<tag>/` (with `scripts/fetch_trace.sh`).
 6. Prints the report.
 
-The server must not already be running. A run makes about 325 bytes of trace and fio logs per request, about 4 MB per minute at the first run's 214 requests/s.
+Add `norandommap` after the tag (`FIO_RUNTIME=90 scripts/run_traced_test.sh traced4 norandommap`) to run fio with `norandommap=1`. fio then stops shortening I/Os that overlap blocks already used in a pass, so the sizes stay uniform from 4 KiB to 1 MiB. Without it, small sizes dominate. The server must not already be running. A run makes about 325 bytes of trace and fio logs per request, about 4 MB per minute at the first run's 214 requests/s.
 
 Without the jump host, step by step:
 

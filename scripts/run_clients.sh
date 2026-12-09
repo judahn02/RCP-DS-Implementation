@@ -60,7 +60,7 @@ attach_all() {
 
 fio_all() {
 	echo "== fio on all clients (run $tag)"
-	on_all "RUN_TAG=$tag TRACE=$TRACE $REMOTE_DIR/scripts/client.sh fio"
+	on_all "RUN_TAG=$tag TRACE=$TRACE FIO_NORANDOMMAP=$FIO_NORANDOMMAP $REMOTE_DIR/scripts/client.sh fio"
 	local fio_status=$?
 
 	echo "== copying results to $local_dir"

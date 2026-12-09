@@ -67,16 +67,28 @@ run_fio() {
 	local tag="${RUN_TAG:-$(date +%Y%m%d-%H%M%S)}"
 	local out="$project_dir/fio_results/${tag}_$(hostname).json"
 
-	# With tracing, fio also logs every I/O: completion time (Unix ms), latency (ns), read/write,
-	# size and offset, in fio_results/<tag>_<host>_lat.<job>.log. Added to a copy of the job file.
-	local job="$scripts_dir/nbd.fio"
+	# Options added to a copy of the job file's [global] section:
+	# - with tracing, fio also logs every I/O: completion time (Unix ms), latency (ns), read/write,
+	#   size and offset, in fio_results/<tag>_<host>_lat.<job>.log;
+	# - with FIO_NORANDOMMAP=1, norandommap=1 (see config.sh).
+	local extra=()
 	if [[ "$TRACE" == 1 ]]; then
+		extra+=("write_lat_log=$project_dir/fio_results/${tag}_$(hostname)" log_avg_msec=0 log_offset=1 log_unix_epoch=1)
+	fi
+	if [[ "$FIO_NORANDOMMAP" == 1 ]]; then
+		extra+=(norandommap=1)
+	fi
+	local job="$scripts_dir/nbd.fio"
+	if (( ${#extra[@]} )); then
 		job="$(mktemp --suffix=.fio)"
-		sed "/^\[global\]/a write_lat_log=$project_dir/fio_results/${tag}_$(hostname)\nlog_avg_msec=0\nlog_offset=1\nlog_unix_epoch=1" \
-			"$scripts_dir/nbd.fio" > "$job"
+		local lines
+		lines="$(printf '%s\\n' "${extra[@]}")"
+		sed "/^\[global\]/a ${lines%\\n}" "$scripts_dir/nbd.fio" > "$job"
 	fi
 
-	echo "running fio on $NBD_DEV: 3 jobs x ${FIO_RUNTIME}s, queue depth $FIO_IODEPTH"
+	local note=""
+	[[ "$FIO_NORANDOMMAP" == 1 ]] && note=", norandommap"
+	echo "running fio on $NBD_DEV: 3 jobs x ${FIO_RUNTIME}s, queue depth $FIO_IODEPTH$note"
 	NBD_DEV="$NBD_DEV" FIO_RUNTIME="$FIO_RUNTIME" FIO_IODEPTH="$FIO_IODEPTH" \
 		fio --output-format=json --output="$out" "$job"
 	[[ "$job" != "$scripts_dir/nbd.fio" ]] && rm -f "$job"
