@@ -1,22 +1,28 @@
+// The shared part of the client runtime: RpcClient, CallTrace, RpcError. How a call travels
+// is up to the front end the build picked: call_tcp.rs by default, call_udp.rs with the udp feature
+// (see udp_design.md).
+
 use std::io;
-use std::net::SocketAddr;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use crate::stubs::{
-    FromResult, Param, STATUS_ACCEPTED, STATUS_FAILED, STATUS_IN_PROGRESS, STATUS_OK, ToParams, pack, unpack,
-};
-use crate::trace::now_ns;
-use crate::transport::{self, Connection};
+use crate::stubs::{FromResult, ToParams};
 
-// Heartbeats start fast and slow down while the function is still running.
-const FIRST_HEARTBEAT: Duration = Duration::from_millis(5);
-const MAX_HEARTBEAT: Duration = Duration::from_millis(500);
+// The front ends.
+#[cfg(not(feature = "udp"))]
+mod call_tcp;
+#[cfg(not(feature = "udp"))]
+use call_tcp::Link;
+#[cfg(feature = "udp")]
+mod call_udp;
+#[cfg(feature = "udp")]
+use call_udp::Link;
+
 // A call gives up if the result isn't ready after this long.
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct RpcClient {
-    addr: SocketAddr,
+    // How this client reaches the server (the front end's own state).
+    link: Link,
 }
 
 // Timestamps from one call, for tracing (B1..B5 in testing.md), as wall-clock ns.
@@ -66,106 +72,31 @@ impl From<io::Error> for RpcError {
 }
 
 impl RpcClient {
-    // function new, when it returns error, does not leave a port open.
-    // Each request opens its own connection, so new only checks that the server is reachable.
+    // Checks that the server is reachable. When it returns an error, it doesn't leave a port open.
     pub fn new(host: &str, port: u16) -> Result<RpcClient, RpcError> {
-        Ok(RpcClient { addr: transport::find_server(host, port)? })
+        Ok(RpcClient { link: Link::open(host, port)? })
     }
 
     // args is a tuple of the function's arguments; the result is written into out.
-    pub fn call<A: ToParams, R: FromResult>(&self, name: &str, args: A, out: &mut R) -> Result<(), RpcError> {
+    // &mut self: one call at a time per client.
+    pub fn call<A: ToParams, R: FromResult>(
+        &mut self,
+        name: &str,
+        args: A,
+        out: &mut R,
+    ) -> Result<(), RpcError> {
         self.call_traced(name, args, out, None)
     }
 
     // Like call(), and if trace is given, fills it in with the call's timestamps (see CallTrace).
     pub fn call_traced<A: ToParams, R: FromResult>(
-        &self,
+        &mut self,
         name: &str,
         args: A,
         out: &mut R,
-        mut trace: Option<&mut CallTrace>,
+        trace: Option<&mut CallTrace>,
     ) -> Result<(), RpcError> {
-        // request a request id
-        if let Some(t) = trace.as_deref_mut() {
-            t.request_id_start = now_ns();
-        }
-        let id = match self.request(&[Param::U8s(b"request_id".as_slice().into())])? {
-            (STATUS_OK, results) => match &*results {
-                [Param::I32(id)] => *id,
-                _ => return Err(RpcError::BadReply),
-            },
-            _ => return Err(RpcError::Rejected),
-        };
-        if let Some(t) = trace.as_deref_mut() {
-            t.req_id = id;
-        }
-
-        // send request: [name, id, arguments...]
-        let mut request = vec![Param::U8s(name.as_bytes().into()), Param::I32(id)];
-        request.extend(args.to_params());
-        let mut conn = transport::connect(&self.addr)?;
-        if let Some(t) = trace.as_deref_mut() {
-            t.call_sent = now_ns();
-        }
-        conn.send(&pack(&request))?;
-        if Self::read_reply(&mut conn)?.0 != STATUS_ACCEPTED {
-            return Err(RpcError::Rejected);
-        }
-
-        // in a loop, heartbeat until the result is received.
-        // If a heartbeat gets no answer, the error goes back to the caller.
-        let heartbeat = [Param::U8s(b"heartbeat".as_slice().into()), Param::I32(id)];
-        let ack = pack(&[Param::U8s(b"ack".as_slice().into()), Param::I32(id)]);
-        let started = Instant::now();
-        let mut wait = FIRST_HEARTBEAT;
-        loop {
-            let mut conn = transport::connect(&self.addr)?;
-            if let Some(t) = trace.as_deref_mut() {
-                t.heartbeat_sent = now_ns();
-                t.heartbeats += 1;
-            }
-            conn.send(&pack(&heartbeat))?;
-            let (status, results) = Self::read_reply(&mut conn)?;
-            match status {
-                STATUS_IN_PROGRESS => {}
-                STATUS_OK | STATUS_FAILED => {
-                    if let Some(t) = trace.as_deref_mut() {
-                        t.result_received = now_ns();
-                    }
-                    // Tell the server it can delete the result.
-                    conn.send(&ack)?;
-                    if let Some(t) = trace.as_deref_mut() {
-                        t.ack_sent = now_ns();
-                    }
-                    if status == STATUS_FAILED {
-                        return Err(RpcError::Failed);
-                    }
-                    return if out.write_from(&results) { Ok(()) } else { Err(RpcError::BadReply) };
-                }
-                _ => return Err(RpcError::Rejected),
-            }
-            if started.elapsed() > CALL_TIMEOUT {
-                return Err(RpcError::Timeout);
-            }
-            thread::sleep(wait);
-            wait = (wait * 2).min(MAX_HEARTBEAT);
-        }
-    }
-
-    // Sends one message on a fresh connection and returns the reply.
-    fn request(&self, params: &[Param]) -> Result<(u8, Box<[Param]>), RpcError> {
-        let mut conn = transport::connect(&self.addr)?;
-        conn.send(&pack(params))?;
-        Self::read_reply(&mut conn)
-    }
-
-    // A reply is a status byte, then the packed results.
-    fn read_reply(conn: &mut Connection) -> Result<(u8, Box<[Param]>), RpcError> {
-        let Some(reply) = conn.recv()? else {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "server closed without replying").into());
-        };
-        let Some((&status, results)) = reply.split_first() else { return Err(RpcError::BadReply) };
-        let results = unpack(results).ok_or(RpcError::BadReply)?;
-        Ok((status, results))
+        let results = self.link.exchange(name, args.to_params(), trace)?;
+        if out.write_from(&results) { Ok(()) } else { Err(RpcError::BadReply) }
     }
 }

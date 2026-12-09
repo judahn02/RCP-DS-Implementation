@@ -10,6 +10,7 @@
 # fio results are saved as JSON in fio_results/ in the project folder.
 # With TRACE=1 (see config.sh), the bridge records a request trace in TRACE_DIR, and fio also
 # writes a per-I/O latency log next to its JSON.
+# TRANSPORT=udp (see config.sh) builds the bridge for the UDP server; it must match the server.
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -27,7 +28,8 @@ bridge_running() {
 
 prepare() {
 	cleanup
-	cargo build --release
+	echo "building the bridge with TRANSPORT=$TRANSPORT"
+	cargo build --release "${CARGO_FEATURES[@]}"
 	modprobe nbd
 
 	# setsid + nohup keep the bridge running after the ssh session that started it closes.

@@ -47,6 +47,7 @@ Each request gets timestamps on the bridge (B) and the server (S), as wall-clock
 - Metrics 1 and 4 compare timestamps from two VMs, so the VM clocks must be synced (see below). A clock offset makes one of them longer and the other shorter by the same amount, so metrics 1–5 always add up to B1 → B5 and that sum can't reveal it.
 - Clock check instead: for writes and flushes, the final heartbeat and its reply are both small, so they should take about as long each way. Half the difference, ((S4 − B3) − (B4 − S5)) / 2, estimates the server's clock minus the bridge's. It also picks up any real difference between the two directions: on one machine (true offset 0) it measured about 6 µs, mostly the server accepting the connection. A metric 1 or 4 below zero means the clocks are off.
 - Other timestamps: B0 (NBD request read), B2 (the call starts going out, after connecting), B3 (the last heartbeat starts going out, after connecting), B6 (NBD reply written), S1 (whole call read), S5 (result reply written), plus when the server reads the ack.
+- Under UDP (`--features udp`, see [udp_design.md](udp_design.md) section 10) the same points are kept with UDP meanings: B2 is the first call piece sent, B3 the call accepted, S4 the reply's first piece going out, S5 its last piece sent, the ack the reply's last piece acked. Metric 3 becomes "pack reply" (the worker packing the reply, which TCP counts in metric 4), so compare reads by metrics 3 + 4 together. The server also records QUEUED and ASSIGNED, and the report adds two lines per operation: queue wait (ASSIGNED − QUEUED, a request waiting for a free worker) and send call (B2 → S1). The clock check uses the REQUEST_ID packet (B1 → QUEUED) and the READY packet (ASSIGNED → B2) instead. The trace files record which transport made them, and the report says which it found.
 - Side metric, for notes only: fio's latency − (B1 → B5). This covers the kernel, queueing in the socket, NBD decoding before B1 and the NBD reply after B5. Measure it at `iodepth=1` to get the fixed kernel cost without queueing; at higher depths the extra is time spent waiting for the bridge.
 
 ### Syncing the VM clocks to the Proxmox host
@@ -78,11 +79,11 @@ It does the following:
 5. Copies everything to `traces/<tag>/` and `fio_results/<tag>/` (with `scripts/fetch_trace.sh`).
 6. Prints the report.
 
-Add `norandommap` after the tag (`FIO_RUNTIME=90 scripts/run_traced_test.sh traced4 norandommap`) to run fio with `norandommap=1`. fio then stops shortening I/Os that overlap blocks already used in a pass, so the sizes stay uniform from 4 KiB to 1 MiB. Without it, small sizes dominate. The server must not already be running. A run makes about 325 bytes of trace and fio logs per request, about 4 MB per minute at the first run's 214 requests/s.
+Add `udp` (`FIO_RUNTIME=90 scripts/run_traced_test.sh udp1 norandommap udp`) to build and run the server and the bridge with the UDP transport; `tcp` is the default (`TRANSPORT` in `scripts/config.sh`). Add `norandommap` after the tag (`FIO_RUNTIME=90 scripts/run_traced_test.sh traced4 norandommap`) to run fio with `norandommap=1`. fio then stops shortening I/Os that overlap blocks already used in a pass, so the sizes stay uniform from 4 KiB to 1 MiB. Without it, small sizes dominate. The server must not already be running. A run makes about 325 bytes of trace and fio logs per request, about 4 MB per minute at the first run's 214 requests/s.
 
 Without the jump host, step by step:
 
-1. Server VM: `TRACE=1 scripts/server.sh`
+1. Server VM: `TRACE=1 scripts/server.sh` (for UDP: `TRACE=1 TRANSPORT=udp scripts/server.sh`, and `TRANSPORT=udp` on the `run_clients.sh attach` below too)
 2. Here: `TRACE=1 scripts/run_clients.sh attach`, then `TRACE=1 scripts/run_clients.sh fio` (fio also writes per-I/O logs, copied back to `fio_results/<run>/`), then `scripts/run_clients.sh detach`.
 3. Here, a second or more after the run: `scripts/collect_traces.sh` copies the trace files and a chrony snapshot from every VM to `traces/<time>/<vm ip>/`. The snapshot is taken at collection time, so collect soon after the run.
 4. `python3 scripts/trace_report.py traces/<time>/ fio_results/<run>/` prints:

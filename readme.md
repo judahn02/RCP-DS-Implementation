@@ -24,6 +24,17 @@ The test fills all 256 MiB of the server's data, and the client and the server e
 cargo run --release -- client localhost 8080 size=16
 ```
 
+### TCP or UDP
+
+The client and the server talk over TCP unless built with the `udp` feature (see [udp_design.md](udp_design.md)). Both sides must be built the same way:
+
+```bash
+cargo run --release --features udp -- server 8080
+cargo run --release --features udp -- client localhost 8080 size=16
+```
+
+The UDP server also uses UDP ports 8081–8112 for its workers (the port given + 1 to + 32). `RCP_UDP_DROP=0.05` in front of either command makes it drop 5% of the UDP packets it sends, to test recovery from loss. On the VMs, `TRANSPORT=udp` picks it for the scripts (`scripts/config.sh`).
+
 ### Batch of clients
 
 To run a batch of clients at the same time (change the `10` if you don't want to use 10):

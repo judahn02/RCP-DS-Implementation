@@ -10,8 +10,8 @@
 //     making the hot path wait.
 //
 // File format (all numbers little-endian):
-//   header: "RCPTRACE" (8 bytes), version u16, kind u8 (1 = server, 2 = bridge), 0 u8,
-//           record size u16, 0 u16                                               = 16 bytes
+//   header: "RCPTRACE" (8 bytes), version u16, kind u8 (1 = server, 2 = bridge),
+//           transport u8 (0 = TCP, 1 = UDP), record size u16, 0 u16             = 16 bytes
 //   then blocks, one per write: record count u32, records dropped since the last block u32,
 //           then that many records.
 // scripts/trace_report.py reads these files.
@@ -45,13 +45,28 @@ pub trait Record: Copy + Send + 'static {
 
 // ---- Server: one record per event ----
 
-// Event kinds (S1..S5 in testing.md, plus the ack).
+// Which transport this build uses, recorded in the file header so trace_report.py knows what
+// the event kinds below mean.
+const TRANSPORT: u8 = if cfg!(feature = "udp") { 1 } else { 0 };
+
+// Event kinds (S1..S5 in testing.md, plus the ack). Where TCP and UDP differ, both are given.
 pub const CALL_RECEIVED: u8 = 1; // S1: the whole call, data included, has been read
 pub const HANDLER_START: u8 = 2; // S2: just before the handler runs
-pub const HANDLER_DONE: u8 = 3; // S3: the handler returned (taken before the result is stored)
-pub const RESULT_HEARTBEAT: u8 = 4; // S4: the heartbeat that collects the result has been read
-pub const RESULT_SENT: u8 = 5; // S5: the reply with the result has been written
-pub const ACK_RECEIVED: u8 = 6; // the client's ack has been read
+pub const HANDLER_DONE: u8 = 3; // S3: the handler returned (taken before the result is stored or sent)
+// S4. TCP: the heartbeat that collects the result has been read.
+//     UDP: the first piece of the reply is about to go out.
+pub const RESULT_START: u8 = 4;
+// S5. TCP: the reply with the result has been written.
+//     UDP: the last piece of the reply has gone out (the first time; resends don't count).
+pub const RESULT_SENT: u8 = 5;
+// TCP: the client's ack has been read. UDP: the reply's last piece has been acked.
+pub const ACK_RECEIVED: u8 = 6;
+// UDP only: the main thread queued the request (its REQUEST_ID had arrived).
+#[cfg_attr(not(feature = "udp"), allow(dead_code))]
+pub const QUEUED: u8 = 7;
+// UDP only: a worker took the request off the queue and is about to send READY.
+#[cfg_attr(not(feature = "udp"), allow(dead_code))]
+pub const ASSIGNED: u8 = 8;
 
 #[derive(Clone, Copy)]
 pub struct ServerEvent {
@@ -130,7 +145,7 @@ impl<R: Record> Tracer<R> {
         let mut header = Vec::with_capacity(16);
         header.extend_from_slice(MAGIC);
         header.extend_from_slice(&VERSION.to_le_bytes());
-        header.extend_from_slice(&[R::KIND, 0]);
+        header.extend_from_slice(&[R::KIND, TRANSPORT]);
         header.extend_from_slice(&(R::SIZE as u16).to_le_bytes());
         header.extend_from_slice(&0u16.to_le_bytes());
         file.write_all(&header)?;

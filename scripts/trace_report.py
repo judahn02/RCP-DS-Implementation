@@ -21,11 +21,18 @@ how far off metrics 1 and 4 can be; the report prints it and the plot's legend n
 Metrics, in ns from the trace (printed in microseconds):
   1 request  S2 - B1   request_id started -> server has the whole call, just before the handler
   2 handler  S3 - S2
-  3 idle     S4 - S3   result ready -> the heartbeat that collects it has arrived
-  4 return   B4 - S4   -> the bridge has read the whole response
+  3 idle     S4 - S3   TCP: result ready -> the heartbeat that collects it has arrived
+                       UDP ("3 pack reply"): result ready -> its first piece goes out, which is
+                       mostly packing the reply (under TCP that packing is part of metric 4)
+  4 return   B4 - S4   -> the bridge has the whole response
   5 ack      B5 - B4
 Metrics 1 and 4 use both VMs' clocks; the rest use one clock each.
 Side metric: fio latency - (B5 - B1) summed over the bridge requests that made up the fio I/O.
+
+The trace files record which transport the build used (TCP or UDP). Under UDP the report also
+prints, per operation, two parts of metric 1: queue wait (QUEUED -> ASSIGNED, server clock: a
+request waiting for a free worker) and send call (B2 -> S1: the call's pieces in flight, both
+clocks). See udp_design.md section 10 for what each B and S point means under UDP.
 """
 import argparse
 import csv
@@ -49,20 +56,25 @@ BRIDGE_DTYPE = np.dtype([
 ])
 DTYPES = {SERVER_KIND: SERVER_DTYPE, BRIDGE_KIND: BRIDGE_DTYPE}
 
-# Server event kinds (src/trace.rs).
-S1, S2, S3, S4, S5, ACK = 1, 2, 3, 4, 5, 6
+# Server event kinds (src/trace.rs). QUEUED and ASSIGNED are UDP only.
+S1, S2, S3, S4, S5, ACK, QUEUED, ASSIGNED = 1, 2, 3, 4, 5, 6, 7, 8
+TRANSPORTS = {0: "TCP", 1: "UDP"}
 OPS = {0: "read", 1: "write", 3: "flush"}
-METRICS = ["1 request", "2 handler", "3 idle", "4 return", "5 ack"]
+METRICS_TCP = ["1 request", "2 handler", "3 idle", "4 return", "5 ack"]
+# Under UDP metric 3 isn't waiting for a heartbeat: it's the worker packing the reply before its first
+# piece goes out (under TCP the same packing falls inside metric 4).
+METRICS_UDP = ["1 request", "2 handler", "3 pack reply", "4 return", "5 ack"]
+METRICS = METRICS_TCP  # main() switches it to METRICS_UDP for UDP traces
 
 
 def read_trace(path):
-    """Returns (kind, records, dropped) for one trace file."""
+    """Returns (kind, records, dropped, transport) for one trace file. transport: "TCP" or "UDP"."""
     data = Path(path).read_bytes()
     if len(data) < 16 or data[:8] != MAGIC:
         raise ValueError(f"{path}: not a trace file")
-    version, kind, _, size = struct.unpack_from("<HBBH", data, 8)
+    version, kind, transport, size = struct.unpack_from("<HBBH", data, 8)
     dtype = DTYPES.get(kind)
-    if version != 1 or dtype is None or size != dtype.itemsize:
+    if version != 1 or dtype is None or size != dtype.itemsize or transport not in TRANSPORTS:
         raise ValueError(f"{path}: unsupported trace (version {version}, kind {kind}, record size {size})")
     pos, parts, dropped = 16, [], 0
     while pos + 8 <= len(data):
@@ -73,7 +85,7 @@ def read_trace(path):
         parts.append(np.frombuffer(data, dtype, available, pos))
         pos += count * size
     records = np.concatenate(parts) if parts else np.empty(0, dtype)
-    return kind, records, dropped
+    return kind, records, dropped, TRANSPORTS[transport]
 
 
 def read_fio_log(path):
@@ -196,9 +208,10 @@ def stats_line(name, values_ns):
 
 def join(bridge, client, server):
     """One row per traced bridge request that has all of S1..S5. Returns a dict of int64 arrays.
-    client[i] numbers the bridge trace file (so the client VM) that bridge[i] came from."""
+    client[i] numbers the bridge trace file (so the client VM) that bridge[i] came from.
+    "queued" and "assigned" are the UDP events, 0 where there are none."""
     times = {}
-    for kind in (S1, S2, S3, S4, S5, ACK):
+    for kind in (S1, S2, S3, S4, S5, ACK, QUEUED, ASSIGNED):
         events = server[server["kind"] == kind]
         times[kind] = dict(zip(events["req_id"].tolist(), events["t"].tolist()))
 
@@ -215,6 +228,9 @@ def join(bridge, client, server):
     b = rows["b"].astype(np.int64)
     t = {f"B{i}": b[:, i] for i in range(7)}
     t.update({f"S{k}": np.array(v, dtype=np.int64) for k, v in s.items()})
+    ids = rows["req_id"].tolist()
+    t["queued"] = np.array([times[QUEUED].get(r, 0) for r in ids], dtype=np.int64)
+    t["assigned"] = np.array([times[ASSIGNED].get(r, 0) for r in ids], dtype=np.int64)
     t["op"] = rows["op"].astype(np.int64)
     t["offset"] = rows["offset"].astype(np.int64)
     t["length"] = rows["length"].astype(np.int64)
@@ -224,7 +240,7 @@ def join(bridge, client, server):
     t["error"] = rows["error"].astype(np.int64)
     t["1 request"] = t["S2"] - t["B1"]
     t["2 handler"] = t["S3"] - t["S2"]
-    t["3 idle"] = t["S4"] - t["S3"]
+    t[METRICS[2]] = t["S4"] - t["S3"]
     t["4 return"] = t["B4"] - t["S4"]
     t["5 ack"] = t["B5"] - t["B4"]
     t["total"] = t["B5"] - t["B1"]
@@ -279,7 +295,7 @@ def pyplot():
         return None
 
 
-def plot_stacked(plt, t, out_dir, clients, bounds, sigmas, jobs):
+def plot_stacked(plt, t, out_dir, clients, bounds, sigmas, jobs, transport):
     """Mean time in each of metrics 1-5, stacked. With fio logs, one panel per fio job, showing
     the operations that job made (randrw-50-50: a read and a write column). Without them, one panel
     for reads and one for writes. Each panel has its own scale, since totals can differ a lot.
@@ -321,7 +337,7 @@ def plot_stacked(plt, t, out_dir, clients, bounds, sigmas, jobs):
         ax.set_ylim(0, top * 1.08)
         ax.set_ylabel(f"mean time ({unit})")
         ax.set_title(title, fontsize=10)
-    fig.suptitle("Where a request's time goes (mean of each stage)")
+    fig.suptitle(f"Where a request's time goes (mean of each stage, {transport})")
 
     # Legend: the stages top to bottom, as stacked, then the clock bounds.
     handles = bars[::-1]
@@ -347,7 +363,7 @@ def plot_stacked(plt, t, out_dir, clients, bounds, sigmas, jobs):
 
 
 def dump(path):
-    kind, records, dropped = read_trace(path)
+    kind, records, dropped, transport = read_trace(path)
     w = csv.writer(sys.stdout)
     if kind == SERVER_KIND:
         w.writerow(["req_id", "kind", "t_ns"])
@@ -359,7 +375,7 @@ def dump(path):
         for r in records:
             w.writerow([r["cookie"], r["op"], r["offset"], r["length"], r["req_id"], r["heartbeats"],
                         r["error"]] + list(r["b"]))
-    print(f"# {len(records)} records, {dropped} dropped", file=sys.stderr)
+    print(f"# {len(records)} records, {dropped} dropped, {transport}", file=sys.stderr)
 
 
 def main():
@@ -379,9 +395,10 @@ def main():
         ap.error("give trace files, fio logs, or folders")
 
     bins, logs = collect(args.paths)
-    bridges, servers, bridge_dirs, server_dirs = [], [], [], []
+    bridges, servers, bridge_dirs, server_dirs, transports = [], [], [], [], set()
     for p in bins:
-        kind, records, dropped = read_trace(p)
+        kind, records, dropped, transport = read_trace(p)
+        transports.add(transport)
         if kind == SERVER_KIND:
             servers.append(records)
             server_dirs.append(p.parent)
@@ -390,13 +407,19 @@ def main():
             bridge_dirs.append(p.parent)
         name = "server" if kind == SERVER_KIND else "bridge"
         note = f", {dropped} DROPPED" if dropped else ""
-        print(f"{p}: {name}, {len(records)} records{note}")
+        print(f"{p}: {name}, {transport}, {len(records)} records{note}")
     if not servers:
         sys.exit("no server trace (rcp_server_*.bin) found: copy it from the server VM too, "
                  "e.g. scripts/fetch_trace.sh TAG <server ip>")
     if not bridges:
         sys.exit("no bridge trace (rcp_bridge_*.bin) found: copy it from the client VM, "
                  "e.g. scripts/fetch_trace.sh TAG <client ip>")
+    if len(transports) > 1:
+        sys.exit("these traces come from both a TCP and a UDP build: report on one run at a time")
+    transport = transports.pop()
+    udp = transport == "UDP"
+    global METRICS
+    METRICS = METRICS_UDP if udp else METRICS_TCP
     # One client per folder (collect_traces.sh makes one per VM, named by its IP).
     client_dirs = list(dict.fromkeys(bridge_dirs))
     clients = [d.name for d in client_dirs]
@@ -416,7 +439,7 @@ def main():
         bridge, client = bridge[during], client[during]
 
     t = join(bridge, client, server)
-    print(f"\n{len(t['op'])} requests joined (of {len(bridge)} bridge records)")
+    print(f"\n{transport}: {len(t['op'])} requests joined (of {len(bridge)} bridge records)")
     if len(t["op"]) == 0:
         sys.exit("no bridge request matched a server request: are these traces from the same run?")
     jobs = fio_jobs(logs)
@@ -433,6 +456,10 @@ def main():
         print(header)
         for m in METRICS + ["total"]:
             print(stats_line(m, t[m][mask]))
+        if udp:
+            queued = mask & (t["queued"] > 0) & (t["assigned"] > 0)
+            print(stats_line("queue wait", (t["assigned"] - t["queued"])[queued]))
+            print(stats_line("send call", (t["S1"] - t["B2"])[mask]))
         print(stats_line("before B1", (t["B1"] - t["B0"])[mask]))
         print(stats_line("after B5", (t["B6"] - t["B5"])[mask]))
 
@@ -479,16 +506,24 @@ def main():
             typical = f", 3 sigma +-{fmt_us(sigmas[n])}" if sigmas[n] is not None else ""
             print(f"  metrics 1 and 4 for {clients[n]}: off by at most +-{fmt_us(b)}{typical}")
 
-    # Clock check, per client. For writes and flushes the final heartbeat and its reply are both
-    # small, so the two directions should take about as long: (out - back) / 2 estimates server
-    # clock - bridge clock. It also includes any real difference between the directions.
+    # Clock check, per client. Two one-packet trips, one each way, should take about as long:
+    # (out - back) / 2 estimates server clock - bridge clock. It also includes any real difference
+    # between the directions.
+    #   TCP: writes and flushes, whose final heartbeat (B3 -> S4) and reply (S5 -> B4) are small.
+    #   UDP: every request: REQUEST_ID (B1 -> QUEUED) and READY (ASSIGNED -> B2). A lost packet
+    #        or a request that waited in the queue only moves a few of them; the median holds.
     print("\nclock check")
     for n in range(len(clients)):
-        small = (t["op"] != 0) & (t["client"] == n)
+        if udp:
+            small = (t["client"] == n) & (t["queued"] > 0) & (t["assigned"] > 0)
+            out = (t["queued"] - t["B1"])[small]
+            back = (t["B2"] - t["assigned"])[small]
+        else:
+            small = (t["op"] != 0) & (t["client"] == n)
+            out = (t["S4"] - t["B3"])[small]
+            back = (t["B4"] - t["S5"])[small]
         if not small.any():
             continue
-        out = (t["S4"] - t["B3"])[small]
-        back = (t["B4"] - t["S5"])[small]
         offset = (out - back) / 2 / 1000
         line = (f"  {clients[n]}: estimated server - bridge clock offset: median {np.median(offset):.1f} us, "
                 f"middle 90% {pct(offset, 5):.1f} to {pct(offset, 95):.1f} us")
@@ -514,13 +549,14 @@ def main():
     saved = []
     plt = pyplot()
     if plt:
-        path = plot_stacked(plt, t, out_dir, clients, bounds, sigmas, jobs)
+        path = plot_stacked(plt, t, out_dir, clients, bounds, sigmas, jobs, transport)
         if path:
             saved.append(path)
     if args.csv:
         path = out_dir / "trace_joined.csv"
         cols = ["req_id", "client", "job", "op", "offset", "length", "heartbeats", "error"] + [f"B{i}" for i in range(7)] \
-            + [f"S{k}" for k in (S1, S2, S3, S4, S5)] + METRICS + ["total"]
+            + [f"S{k}" for k in (S1, S2, S3, S4, S5)] + (["queued", "assigned"] if udp else []) \
+            + METRICS + ["total"]
         with open(path, "w", newline="") as f:
             w = csv.writer(f)
             w.writerow(cols)

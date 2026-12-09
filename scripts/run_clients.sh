@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Run from your own machine to test every client VM at once (CLIENT_IPS in config.sh).
 # Start the server first: ssh root@<server> and run scripts/server.sh there.
+# For UDP, use TRANSPORT=udp for both: TRANSPORT=udp scripts/server.sh there, and
+# TRANSPORT=udp scripts/run_clients.sh here (the bridges must be built the same way).
 #
 #   scripts/run_clients.sh          attach, run fio, then detach (also on Ctrl-C or failure)
 #   scripts/run_clients.sh attach   git pull, build, restart the bridge and (re)attach /dev/nbd0
@@ -52,7 +54,7 @@ detach_all() {
 
 attach_all() {
 	echo "== pull, build and attach"
-	if ! on_all "cd $REMOTE_DIR && git pull --ff-only && TRACE=$TRACE scripts/client.sh prepare"; then
+	if ! on_all "cd $REMOTE_DIR && git pull --ff-only && TRACE=$TRACE TRANSPORT=$TRANSPORT scripts/client.sh prepare"; then
 		echo "== not every client is ready" >&2
 		return 1
 	fi

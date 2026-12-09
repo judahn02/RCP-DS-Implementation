@@ -10,5 +10,5 @@ rand = "0.10.3"
 rand_distr = "0.6"
 
 [features]
-# Use the UDP transport instead of TCP (src/transport/). Not written yet.
+# Use the UDP transport instead of TCP (src/transport/udp.rs, udp_design.md).
 udp = []

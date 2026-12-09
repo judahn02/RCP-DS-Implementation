@@ -4,12 +4,13 @@
 //
 // The transport is picked when building:
 //   cargo build --release                  -> TCP (tcp.rs)
-//   cargo build --release --features udp   -> UDP (udp.rs, not written yet)
+//   cargo build --release --features udp   -> UDP (udp.rs)
 
 #[cfg(not(feature = "udp"))]
 mod tcp;
 #[cfg(not(feature = "udp"))]
 pub use tcp::{Connection, Listener, connect, find_server};
 
-#[cfg(feature = "udp")]
-compile_error!("the UDP transport (src/transport/udp.rs) isn't written yet; build without --features udp");
+// udp.rs is also built for `cargo test`, so its tests run in a normal (TCP) build.
+#[cfg(any(feature = "udp", test))]
+pub mod udp;

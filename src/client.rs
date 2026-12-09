@@ -55,7 +55,7 @@ pub fn client_main(args: &[String]) {
 	};
 
     // Initialize client
-	let client = match RpcClient::new(host, port) {
+	let mut client = match RpcClient::new(host, port) {
 		Ok(client) => client,
 		Err(e) => {
 			eprintln!("error: could not connect to {host}:{port}: {e:?}");
@@ -90,9 +90,9 @@ pub fn client_main(args: &[String]) {
 		}
 	}
 	let passed = if old {
-		old_test(&client)
+		old_test(&mut client)
 	} else {
-		rw_test(&client, seed.unwrap_or_else(|| rand::rng().random()), sizes, file_size)
+		rw_test(&mut client, seed.unwrap_or_else(|| rand::rng().random()), sizes, file_size)
 	};
 	if !passed {
 		std::process::exit(1);
@@ -161,7 +161,7 @@ impl Distribution<usize> for SizeDistribution {
 // Single client only: another client writing at the same time would make the check fail.
 // Returns true if nothing failed and every result matched.
 // file_size is how much of the data to fill and use: FILE_SIZE unless size=<MiB> was given.
-fn rw_test(client: &RpcClient, seed: u64, kind: SizeKind, file_size: usize) -> bool {
+fn rw_test(client: &mut RpcClient, seed: u64, kind: SizeKind, file_size: usize) -> bool {
 	// Print the seed first, so a run can be repeated exactly with: client <host> <port> <seed> <sizes>
 	println!("seed {seed}, {} sizes", kind.name());
 	let mut rng = StdRng::seed_from_u64(seed);
@@ -188,7 +188,7 @@ fn rw_test(client: &RpcClient, seed: u64, kind: SizeKind, file_size: usize) -> b
 // Fills the first file_size bytes of the server's data with random bytes, flushes it to disk,
 // and checks info.
 // Returns the bytes, as the local copy the reads are checked against. None if any step fails.
-fn fill(client: &RpcClient, rng: &mut StdRng, file_size: usize) -> Option<Vec<u8>> {
+fn fill(client: &mut RpcClient, rng: &mut StdRng, file_size: usize) -> Option<Vec<u8>> {
 	let mut expected = vec![0u8; file_size];
 	rng.fill(&mut expected[..]);
 
@@ -258,7 +258,7 @@ struct OpResults {
 // The timed loop. Each step is a read or a write at a random offset, with a size from the
 // matching distribution. Only the call itself is timed: making data and checking results are not.
 fn run_ops(
-	client: &RpcClient,
+	client: &mut RpcClient,
 	rng: &mut StdRng,
 	expected: &mut [u8],
 	read_sizes: &impl Distribution<usize>,
@@ -406,7 +406,7 @@ fn stats(values: &[f64]) -> Option<(f64, f64, f64)> {
 
 // Calls each function on the server and checks the answer against running it locally.
 // Returns true if every answer matched.
-fn old_test(client: &RpcClient) -> bool {
+fn old_test(client: &mut RpcClient) -> bool {
     // Initializes testing data
     let mut rng = rand::rng(); let data: [u8; 64] =
 			std::array::from_fn(|_|rng.random());

@@ -9,6 +9,23 @@ SERVER_PORT="${SERVER_PORT:-8080}"   # the RPC server's port
 NBD_PORT="${NBD_PORT:-10809}"        # the bridge listens on 127.0.0.1:NBD_PORT on each client
 NBD_DEV="${NBD_DEV:-/dev/nbd0}"
 
+# The RPC transport between the bridges and the server: tcp or udp (see udp_design.md). The server
+# and every client must use the same one, since server.sh and client.sh build with it:
+#   TRANSPORT=udp scripts/server.sh                 on the server VM
+#   TRANSPORT=udp scripts/run_clients.sh            from here (or scripts/run_traced_test.sh udp)
+# With udp the server's workers also use UDP ports SERVER_PORT+1 to SERVER_PORT+32.
+TRANSPORT="${TRANSPORT:-tcp}"
+# Sets CARGO_FEATURES (the cargo build flags) and LISTENING (an ss command that lists the server's
+# listening sockets) from TRANSPORT. Call it again after changing TRANSPORT.
+transport_settings() {
+	case "$TRANSPORT" in
+		tcp) CARGO_FEATURES=(); LISTENING="ss -ltnH" ;;
+		udp) CARGO_FEATURES=(--features udp); LISTENING="ss -lunH" ;;
+		*) echo "TRANSPORT must be tcp or udp, not '$TRANSPORT'" >&2; exit 1 ;;
+	esac
+}
+transport_settings
+
 # Where the project lives on each VM, and where vm_setup.sh clones it from.
 REMOTE_DIR="${REMOTE_DIR:-/root/RCP-DS-Implementation}"
 REPO_URL="${REPO_URL:-https://github.com/judahn02/RCP-DS-Implementation.git}"

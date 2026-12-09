@@ -92,7 +92,7 @@ pub fn nbd_main(args: &[String]) {
 		_ => usage(),
 	};
 
-	let client = match RpcClient::new(host, port) {
+	let mut client = match RpcClient::new(host, port) {
 		Ok(client) => client,
 		Err(e) => {
 			eprintln!("error: could not connect to the storage server at {host}:{port}: {e:?}");
@@ -123,7 +123,7 @@ pub fn nbd_main(args: &[String]) {
 		let result = stream.and_then(|stream| {
 			let peer = stream.peer_addr()?;
 			println!("connection from {peer}");
-			serve(&client, stream)
+			serve(&mut client, stream)
 		});
 		match result {
 			Ok(()) => println!("connection closed"),
@@ -142,7 +142,7 @@ fn usage() -> ! {
 }
 
 // One NBD connection: the handshake, then requests until the client disconnects.
-fn serve(client: &RpcClient, mut stream: TcpStream) -> io::Result<()> {
+fn serve(client: &mut RpcClient, mut stream: TcpStream) -> io::Result<()> {
 	stream.set_nodelay(true)?;
 	if handshake(&mut stream)? {
 		transmission(client, &mut stream)?;
@@ -241,7 +241,7 @@ struct Request {
 }
 
 // Handles requests one at a time until the client sends CMD_DISC or closes the connection.
-fn transmission(client: &RpcClient, stream: &mut TcpStream) -> io::Result<()> {
+fn transmission(client: &mut RpcClient, stream: &mut TcpStream) -> io::Result<()> {
 	let tracing = trace::bridge_on();
 	loop {
 		let mut header = [0u8; 28];
@@ -363,7 +363,7 @@ fn rpc_range(request: &Request, past_end: u32) -> Result<(i32, i32), u32> {
 }
 
 // trace, if given, gets the RPC call's timestamps.
-fn nbd_read(client: &RpcClient, request: &Request, trace: Option<&mut CallTrace>) -> Result<Box<[u8]>, u32> {
+fn nbd_read(client: &mut RpcClient, request: &Request, trace: Option<&mut CallTrace>) -> Result<Box<[u8]>, u32> {
 	let (offset, length) = rpc_range(request, EINVAL)?;
 	let mut bytes: Box<[u8]> = Box::new([]);
 	client.call_traced("read", (offset, length), &mut bytes, trace).map_err(|e| rpc_failed("read", e))?;
@@ -375,7 +375,7 @@ fn nbd_read(client: &RpcClient, request: &Request, trace: Option<&mut CallTrace>
 	Ok(bytes)
 }
 
-fn nbd_write(client: &RpcClient, request: &Request, data: &[u8], trace: Option<&mut CallTrace>) -> Result<(), u32> {
+fn nbd_write(client: &mut RpcClient, request: &Request, data: &[u8], trace: Option<&mut CallTrace>) -> Result<(), u32> {
 	// ENOSPC for a write past the end, as the protocol asks.
 	let (offset, length) = rpc_range(request, ENOSPC)?;
 	let mut written = 0i32;
@@ -387,7 +387,7 @@ fn nbd_write(client: &RpcClient, request: &Request, data: &[u8], trace: Option<&
 	Ok(())
 }
 
-fn nbd_flush(client: &RpcClient, trace: Option<&mut CallTrace>) -> Result<(), u32> {
+fn nbd_flush(client: &mut RpcClient, trace: Option<&mut CallTrace>) -> Result<(), u32> {
 	let mut status = 0i32;
 	client.call_traced("flush", (), &mut status, trace).map_err(|e| rpc_failed("flush", e))?;
 	if status != 0 {

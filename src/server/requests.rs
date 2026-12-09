@@ -1,5 +1,5 @@
 // Request bookkeeping: hands out request IDs and remembers where each request is
-// until the client collects its result. Shared by all worker threads.
+// until the client has its result. Shared by all threads.
 // The lock is only ever taken inside this file, and never held while a function runs.
 
 use std::collections::HashMap;
@@ -9,8 +9,22 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use crate::stubs::Param;
 
 // Where a request is, keyed by its request ID.
+// TCP uses InProgress, Done and Failed: the result waits in the table for a heartbeat to collect it.
+// UDP uses Queued, Assigned, InProgress and Sending: the worker sends the result itself, so the
+// table only says where the request is (udp_design.md section 8). Done and Failed are still what
+// run_call() returns.
 pub(super) enum Progress {
+    // Waiting in the queue for a free worker.
+    #[cfg(feature = "udp")]
+    Queued,
+    // A worker has it and is waiting for the call on this port.
+    #[cfg(feature = "udp")]
+    Assigned(u16),
+    // The call has arrived and is running.
     InProgress,
+    // The function has returned and the worker is sending the result.
+    #[cfg(feature = "udp")]
+    Sending,
     Done(Box<[Param]>),
     Failed,
 }
@@ -21,8 +35,13 @@ pub(super) struct RequestTable {
     first: i32,
     // The next ID to hand out. Atomic so IDs stay unique when several threads ask at once.
     count: AtomicI32,
-    // request ID -> progress. An entry exists from start() until remove().
+    // request ID -> progress. An entry exists from start() until remove() (TCP),
+    // or from open() until close() (UDP).
     progress: Mutex<HashMap<i32, Progress>>,
+    // (client token, client's counter) -> request ID, so a repeated REQUEST_ID gets the same ID.
+    // Kept as long as the request's entry. Taken only on its own, never while holding progress.
+    #[cfg(feature = "udp")]
+    repeats: Mutex<HashMap<(u32, u32), i32>>,
 }
 
 impl RequestTable {
@@ -33,6 +52,8 @@ impl RequestTable {
             first,
             count: AtomicI32::new(first),
             progress: Mutex::new(HashMap::new()),
+            #[cfg(feature = "udp")]
+            repeats: Mutex::new(HashMap::new()),
         }
     }
 
@@ -47,6 +68,7 @@ impl RequestTable {
     }
 
     // Marks id as in progress. Returns false if id was already started, so it isn't run twice.
+    #[cfg(not(feature = "udp"))]
     pub(super) fn start(&self, id: i32) -> bool {
         let mut progress = self.progress.lock().unwrap();
         if progress.contains_key(&id) {
@@ -57,6 +79,7 @@ impl RequestTable {
     }
 
     // Records how a started request ended: Done(results) or Failed.
+    #[cfg(not(feature = "udp"))]
     pub(super) fn finish(&self, id: i32, finished: Progress) {
         self.progress.lock().unwrap().insert(id, finished);
     }
@@ -68,7 +91,37 @@ impl RequestTable {
     }
 
     // Deletes id's entry, once the client has acknowledged its result.
+    #[cfg(not(feature = "udp"))]
     pub(super) fn remove(&self, id: i32) {
         self.progress.lock().unwrap().remove(&id);
+    }
+
+    // ---- UDP ----
+
+    // A REQUEST_ID from client with its counter: returns the request's ID, and true if it is new
+    // (queued now) or false if this REQUEST_ID is a repeat and already has one.
+    // Only the main thread calls this, so the check and the insert can't race.
+    #[cfg(feature = "udp")]
+    pub(super) fn open(&self, client: u32, counter: u32) -> (i32, bool) {
+        if let Some(&id) = self.repeats.lock().unwrap().get(&(client, counter)) {
+            return (id, false);
+        }
+        let id = self.new_id();
+        self.progress.lock().unwrap().insert(id, Progress::Queued);
+        self.repeats.lock().unwrap().insert((client, counter), id);
+        (id, true)
+    }
+
+    // Moves id to a new state (Assigned, InProgress, Sending).
+    #[cfg(feature = "udp")]
+    pub(super) fn set(&self, id: i32, progress: Progress) {
+        self.progress.lock().unwrap().insert(id, progress);
+    }
+
+    // Deletes id's entry and its repeat record: the result was delivered, or the worker gave up.
+    #[cfg(feature = "udp")]
+    pub(super) fn close(&self, id: i32, client: u32, counter: u32) {
+        self.progress.lock().unwrap().remove(&id);
+        self.repeats.lock().unwrap().remove(&(client, counter));
     }
 }

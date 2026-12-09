@@ -132,9 +132,15 @@ fn decode_array<const W: usize, T>(data: &[u8], from_bytes: fn([u8; W]) -> T) ->
 // Reply bodies start with one of these status bytes.
 pub const STATUS_OK: u8 = 0;
 pub const STATUS_ERROR: u8 = 1;
+#[cfg_attr(feature = "udp", allow(dead_code))] // TCP only: under UDP the last call ack means accepted
 pub const STATUS_ACCEPTED: u8 = 2;
 pub const STATUS_IN_PROGRESS: u8 = 3;
 pub const STATUS_FAILED: u8 = 4;
+// UDP heartbeat answers (udp_design.md section 3).
+#[cfg_attr(not(feature = "udp"), allow(dead_code))]
+pub const STATUS_QUEUED: u8 = 5; // waiting for a free worker
+#[cfg_attr(not(feature = "udp"), allow(dead_code))]
+pub const STATUS_READY: u8 = 6; // a worker is waiting for the call on the port given with it
 
 // ---- Turning Rust values into Params and back (used by the client's call()) ----
 
