@@ -13,6 +13,6 @@ NBD_DEV="${NBD_DEV:-/dev/nbd0}"
 REMOTE_DIR="${REMOTE_DIR:-/root/RCP-DS-Implementation}"
 REPO_URL="${REPO_URL:-https://github.com/judahn02/RCP-DS-Implementation.git}"
 
-# fio: seconds per job (there are 4 jobs, so a full run takes about 4x this) and queue depth.
+# fio: seconds per job (there are 3 jobs, so a full run takes about 3x this) and queue depth.
 FIO_RUNTIME="${FIO_RUNTIME:-30}"
 FIO_IODEPTH="${FIO_IODEPTH:-16}"

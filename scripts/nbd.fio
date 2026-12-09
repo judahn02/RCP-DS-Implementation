@@ -1,5 +1,7 @@
 # fio jobs for the NBD disk. scripts/client.sh sets NBD_DEV, FIO_RUNTIME and FIO_IODEPTH.
-# Each job runs on its own (stonewall), one after another, over the whole raw device.
+# Three simple tests, run one after another (stonewall), over the whole raw device:
+# random positions, and each I/O's length picked at random between 4 KiB and 1 MiB.
+# Other tests to come back to later are listed in testing.md.
 
 [global]
 filename=${NBD_DEV}
@@ -9,19 +11,15 @@ iodepth=${FIO_IODEPTH}
 runtime=${FIO_RUNTIME}
 time_based=1
 stonewall
+# Each I/O's length: a random multiple of 4 KiB from 4 KiB to 1 MiB.
+bsrange=4k-1M
 
-[randread-4k]
+[randread]
 rw=randread
-bs=4k
 
-[randwrite-4k]
+[randwrite]
 rw=randwrite
-bs=4k
 
-[seqread-1m]
-rw=read
-bs=1M
-
-[seqwrite-1m]
-rw=write
-bs=1M
+[randrw-50-50]
+rw=randrw
+rwmixread=50

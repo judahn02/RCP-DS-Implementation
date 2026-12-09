@@ -61,7 +61,7 @@ run_fio() {
 	local tag="${RUN_TAG:-$(date +%Y%m%d-%H%M%S)}"
 	local out="$project_dir/fio_results/${tag}_$(hostname).json"
 
-	echo "running fio on $NBD_DEV: 4 jobs x ${FIO_RUNTIME}s, queue depth $FIO_IODEPTH"
+	echo "running fio on $NBD_DEV: 3 jobs x ${FIO_RUNTIME}s, queue depth $FIO_IODEPTH"
 	NBD_DEV="$NBD_DEV" FIO_RUNTIME="$FIO_RUNTIME" FIO_IODEPTH="$FIO_IODEPTH" \
 		fio --output-format=json --output="$out" "$scripts_dir/nbd.fio"
 	echo "fio results: $out"
