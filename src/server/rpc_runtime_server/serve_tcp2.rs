@@ -18,8 +18,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use super::{Progress, Queue, RpcServer, Runtime, slot};
-use crate::stubs::{Param, STATUS_ERROR, STATUS_FAILED, unpack};
+use super::{Progress, Queue, RpcServer, Runtime, slot, unpack_call};
+use crate::stubs::{Param, STATUS_ERROR, STATUS_FAILED};
 use crate::trace;
 use crate::transport::tcp2;
 
@@ -184,7 +184,7 @@ impl<S> Runtime<S> {
     // Runs one call and returns the reply body: a status byte, then the results when it's OK.
     fn run_job(&self, state: &mut S, job: &Job) -> Vec<u8> {
         // The call is pack([name, args...]); its ID is in the frame header.
-        let params = unpack(&job.body);
+        let (params, unpack_ns) = unpack_call(&job.body);
         let call = params.as_deref().and_then(|params| match params {
             [Param::U8s(name), args @ ..] => Some((std::str::from_utf8(name).ok()?, args)),
             _ => None,
@@ -192,8 +192,8 @@ impl<S> Runtime<S> {
         match call {
             // request_id is built in for the other transports; tcp2 has no use for it.
             Some((name, args)) if name != "request_id" && slot(name).is_some() => {
-                match self.run_call(state, job.id, name, args, job.received) {
-                    Progress::Done(results) => Self::ok_reply(&results),
+                match self.run_call(state, job.id, name, args, job.received, unpack_ns) {
+                    Progress::Done(results) => Self::ok_reply_traced(job.id, &results),
                     _ => vec![STATUS_FAILED],
                 }
             }

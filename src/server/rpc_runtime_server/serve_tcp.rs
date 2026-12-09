@@ -19,7 +19,7 @@
 use std::io;
 use std::thread;
 
-use super::{Progress, RpcServer, Runtime, slot};
+use super::{Progress, RpcServer, Runtime, slot, unpack_call};
 use crate::stubs::{
     Param, STATUS_ACCEPTED, STATUS_ERROR, STATUS_FAILED, STATUS_IN_PROGRESS, unpack,
 };
@@ -82,7 +82,7 @@ impl<S> Runtime<S> {
             0
         };
 
-        let params = unpack(&body);
+        let (params, unpack_ns) = unpack_call(&body);
         let request = params.as_deref().and_then(|params| match params {
             [Param::U8s(name), args @ ..] => Some((std::str::from_utf8(name).ok()?, args)),
             _ => None,
@@ -108,12 +108,12 @@ impl<S> Runtime<S> {
                 conn.close();
                 status
             }
-            _ => self.call(state, &mut conn, name, args, received),
+            _ => self.call(state, &mut conn, name, args, received, unpack_ns),
         }
     }
 
     // Accepts a function call, then runs it. The result waits in progress for a heartbeat.
-    // received: when the call had been read (for tracing).
+    // received: when the call had been read, unpack_ns: how long unpacking it took (for tracing).
     fn call(
         &self,
         state: &mut S,
@@ -121,6 +121,7 @@ impl<S> Runtime<S> {
         name: &str,
         args: &[Param],
         received: u64,
+        unpack_ns: u64,
     ) -> io::Result<()> {
         let Some((id, args)) = self.issued_id(args) else {
             return conn.send(&[STATUS_ERROR]);
@@ -139,7 +140,7 @@ impl<S> Runtime<S> {
         let _ = conn.send(&[STATUS_ACCEPTED]);
         conn.close();
 
-        let finished = self.run_call(state, id, name, args, received);
+        let finished = self.run_call(state, id, name, args, received, unpack_ns);
         self.requests.finish(id, finished);
         Ok(())
     }
@@ -155,7 +156,8 @@ impl<S> Runtime<S> {
         let (reply, needs_ack) = self.requests.with_progress(id, |progress| match progress {
             None => (vec![STATUS_ERROR], false),
             Some(Progress::InProgress) => (vec![STATUS_IN_PROGRESS], false),
-            Some(Progress::Done(results)) => (Self::ok_reply(results), true),
+            // Packed here, after S4 (the heartbeat arriving), so inside metric 4.
+            Some(Progress::Done(results)) => (Self::ok_reply_traced(id, results), true),
             Some(Progress::Failed) => (vec![STATUS_FAILED], true),
         });
         conn.send(&reply)?;

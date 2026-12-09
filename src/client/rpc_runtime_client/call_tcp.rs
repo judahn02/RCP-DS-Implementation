@@ -7,9 +7,9 @@ use std::net::SocketAddr;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{CALL_TIMEOUT, CallTrace, RpcError};
+use super::{CALL_TIMEOUT, CallTrace, RpcError, pack_traced, unpack_traced};
 use crate::stubs::{
-    Param, STATUS_ACCEPTED, STATUS_FAILED, STATUS_IN_PROGRESS, STATUS_OK, pack, pack_joined, unpack,
+    Param, STATUS_ACCEPTED, STATUS_FAILED, STATUS_IN_PROGRESS, STATUS_OK, pack,
 };
 use crate::trace::now_ns;
 use crate::transport::{self, Connection};
@@ -40,11 +40,6 @@ impl Link {
         args: Vec<Param>,
         mut trace: Option<&mut CallTrace>,
     ) -> Result<Box<[Param]>, RpcError> {
-        // Pack the arguments first, before B1, as every transport does, so packing is timed the
-        // same way under each. [name, id] goes in front once the ID is known.
-        let packed_args = pack(&args);
-        drop(args);
-
         // request a request id
         if let Some(t) = trace.as_deref_mut() {
             t.request_id_start = now_ns();
@@ -61,15 +56,14 @@ impl Link {
         }
 
         // send request: [name, id, arguments...]
-        let head = [Param::U8s(name.as_bytes().into()), Param::I32(id)];
-        let request = pack_joined(&head, &packed_args);
-        drop(packed_args);
+        let mut request = vec![Param::U8s(name.as_bytes().into()), Param::I32(id)];
+        request.extend(args);
         let mut conn = transport::connect(&self.addr)?;
         if let Some(t) = trace.as_deref_mut() {
             t.call_sent = now_ns();
         }
-        conn.send(&request)?;
-        if Self::read_reply(&mut conn)?.0 != STATUS_ACCEPTED {
+        conn.send(&pack_traced(&request, &mut trace))?;
+        if Self::read_reply(&mut conn, &mut None)?.0 != STATUS_ACCEPTED {
             return Err(RpcError::Rejected);
         }
 
@@ -86,10 +80,10 @@ impl Link {
                 t.heartbeats += 1;
             }
             conn.send(&pack(&heartbeat))?;
-            let reply = Self::read_raw(&mut conn)?;
-            match reply[0] {
+            let (status, results) = Self::read_reply(&mut conn, &mut trace)?;
+            match status {
                 STATUS_IN_PROGRESS => {}
-                status @ (STATUS_OK | STATUS_FAILED) => {
+                STATUS_OK | STATUS_FAILED => {
                     if let Some(t) = trace.as_deref_mut() {
                         t.result_received = now_ns();
                     }
@@ -101,8 +95,7 @@ impl Link {
                     if status == STATUS_FAILED {
                         return Err(RpcError::Failed);
                     }
-                    // Unpacked only now, after B5, as under UDP and tcp2.
-                    return unpack(&reply[1..]).ok_or(RpcError::BadReply);
+                    return Ok(results);
                 }
                 _ => return Err(RpcError::Rejected),
             }
@@ -118,18 +111,14 @@ impl Link {
     fn request(&self, params: &[Param]) -> Result<(u8, Box<[Param]>), RpcError> {
         let mut conn = transport::connect(&self.addr)?;
         conn.send(&pack(params))?;
-        Self::read_reply(&mut conn)
+        Self::read_reply(&mut conn, &mut None)
     }
 
-    // A reply is a status byte, then the packed results.
-    fn read_reply(conn: &mut Connection) -> Result<(u8, Box<[Param]>), RpcError> {
-        let reply = Self::read_raw(conn)?;
-        let results = unpack(&reply[1..]).ok_or(RpcError::BadReply)?;
-        Ok((reply[0], results))
-    }
-
-    // The reply as it came, status byte first (so never empty), with the results still packed.
-    fn read_raw(conn: &mut Connection) -> Result<Vec<u8>, RpcError> {
+    // A reply is a status byte, then the packed results. trace, if given, gets the unpacking time.
+    fn read_reply(
+        conn: &mut Connection,
+        trace: &mut Option<&mut CallTrace>,
+    ) -> Result<(u8, Box<[Param]>), RpcError> {
         let Some(reply) = conn.recv()? else {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -137,9 +126,10 @@ impl Link {
             )
             .into());
         };
-        if reply.is_empty() {
+        let Some((&status, results)) = reply.split_first() else {
             return Err(RpcError::BadReply);
-        }
-        Ok(reply)
+        };
+        let results = unpack_traced(results, trace).ok_or(RpcError::BadReply)?;
+        Ok((status, results))
     }
 }

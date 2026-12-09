@@ -5,7 +5,7 @@
 use std::io;
 use std::time::Duration;
 
-use crate::stubs::{FromResult, ToParams};
+use crate::stubs::{FromResult, Param, ToParams, pack, unpack};
 use crate::trace::now_ns;
 
 // The front ends.
@@ -30,32 +30,32 @@ pub struct RpcClient {
     link: Link,
 }
 
-// Timestamps from one call, for tracing (C0, B1..B5, C1 in testing.md), as wall-clock ns.
+// Timestamps from one call, for tracing (B1..B5 in testing.md), as wall-clock ns.
 #[derive(Clone, Copy)]
 pub struct CallTrace {
     pub req_id: i32,            // -1 until the server hands out an ID
-    pub call_start: u64,        // C0: call_traced() has been called
     pub request_id_start: u64,  // B1: before connecting to ask for a request ID
     pub call_sent: u64,         // B2: connected, the call starts going out
     pub heartbeat_sent: u64,    // B3: connected, the last heartbeat starts going out
     pub result_received: u64,   // B4: the whole response has been read
     pub ack_sent: u64,          // B5: the ack has been written
-    pub call_end: u64,          // C1: the results are unpacked and written out; 0 if the call failed
     pub heartbeats: u16,
+    pub pack_ns: u32,           // how long packing the call took (stubs.rs pack)
+    pub unpack_ns: u32,         // how long unpacking the reply's results took (stubs.rs unpack)
 }
 
 impl Default for CallTrace {
     fn default() -> Self {
         CallTrace {
             req_id: -1,
-            call_start: 0,
             request_id_start: 0,
             call_sent: 0,
             heartbeat_sent: 0,
             result_received: 0,
             ack_sent: 0,
-            call_end: 0,
             heartbeats: 0,
+            pack_ns: 0,
+            unpack_ns: 0,
         }
     }
 }
@@ -98,26 +98,41 @@ impl RpcClient {
     }
 
     // Like call(), and if trace is given, fills it in with the call's timestamps (see CallTrace).
-    // C0 -> B1 is encoding the call (making the Params, then packing them) and B5 -> C1 decoding
-    // the reply (unpacking it, then writing it into out). Every transport packs before B1 and
-    // unpacks after B5, so these two mean the same under each.
     pub fn call_traced<A: ToParams, R: FromResult>(
         &mut self,
         name: &str,
         args: A,
         out: &mut R,
-        mut trace: Option<&mut CallTrace>,
+        trace: Option<&mut CallTrace>,
     ) -> Result<(), RpcError> {
-        if let Some(t) = trace.as_deref_mut() {
-            t.call_start = now_ns();
-        }
-        let results = self.link.exchange(name, args.to_params(), trace.as_deref_mut())?;
-        if !out.write_from(&results) {
-            return Err(RpcError::BadReply);
-        }
-        if let Some(t) = trace {
-            t.call_end = now_ns();
-        }
-        Ok(())
+        let results = self.link.exchange(name, args.to_params(), trace)?;
+        if out.write_from(&results) { Ok(()) } else { Err(RpcError::BadReply) }
     }
+}
+
+// pack(params), and when tracing, how long that took in trace.pack_ns.
+fn pack_traced(params: &[Param], trace: &mut Option<&mut CallTrace>) -> Box<[u8]> {
+    let Some(t) = trace.as_deref_mut() else {
+        return pack(params);
+    };
+    let start = now_ns();
+    let body = pack(params);
+    t.pack_ns = ns_since(start);
+    body
+}
+
+// unpack(bytes), and when tracing, how long that took in trace.unpack_ns. Called for every reply
+// that has results, so the last one, the call's results, is the one that stays.
+fn unpack_traced(bytes: &[u8], trace: &mut Option<&mut CallTrace>) -> Option<Box<[Param]>> {
+    let Some(t) = trace.as_deref_mut() else {
+        return unpack(bytes);
+    };
+    let start = now_ns();
+    let params = unpack(bytes);
+    t.unpack_ns = ns_since(start);
+    params
+}
+
+fn ns_since(start: u64) -> u32 {
+    now_ns().saturating_sub(start).min(u32::MAX as u64) as u32
 }

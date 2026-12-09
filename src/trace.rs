@@ -12,7 +12,8 @@
 // File format (all numbers little-endian):
 //   header: "RCPTRACE" (8 bytes), version u16, kind u8 (1 = server, 2 = bridge),
 //           transport u8 (0 = TCP, 1 = UDP, 2 = tcp2), record size u16, 0 u16   = 16 bytes
-//   Version 2 added C0 and C1 to the bridge record; the server record is unchanged.
+//   Version 2 added the server's UNPACK_CALL and PACK_REPLY events and the bridge record's pack_ns
+//   and unpack_ns.
 //   then blocks, one per write: record count u32, records dropped since the last block u32,
 //           then that many records.
 // scripts/trace_report.py reads these files.
@@ -78,6 +79,10 @@ pub const QUEUED: u8 = 7;
 // UDP and tcp2: a worker took the request off the queue (UDP: and is about to send READY).
 #[cfg_attr(not(any(feature = "udp", feature = "tcp2")), allow(dead_code))]
 pub const ASSIGNED: u8 = 8;
+// Durations, not times: for these two, t_ns is how long the step took, in ns. The same under every
+// transport. (Since trace version 2.)
+pub const UNPACK_CALL: u8 = 9; // the server unpacking the call (stubs.rs unpack)
+pub const PACK_REPLY: u8 = 10; // the server building the reply: the status byte + pack(results)
 
 #[derive(Clone, Copy)]
 pub struct ServerEvent {
@@ -104,30 +109,28 @@ impl Record for ServerEvent {
 //   B1 request_id started (before connecting)   B5 ack written
 //   B2 call frame starts going out (connected)  B6 NBD reply written to the kernel
 //   B3 last heartbeat frame starts going out (connected)
-// c holds C0 and C1, the RPC call's start and end (call_traced in rpc_runtime_client.rs):
-//   B0 -> C0 -> B1 ... B5 -> C1 -> B6. C0 -> B1 is encoding the call, B5 -> C1 decoding the reply.
-//   C1 is 0 if the call failed.
 #[derive(Clone, Copy, Default)]
 pub struct BridgeRecord {
     pub cookie: u64,
     pub offset: u64,
     pub b: [u64; 7],
-    pub c: [u64; 2],
     pub req_id: i32, // -1 if the RPC never got a request ID
     pub length: u32,
     pub heartbeats: u16,
     pub error: u16, // the NBD error sent back, 0 = success
     pub op: u8,     // the NBD command: 0 read, 1 write, 3 flush
+    pub pack_ns: u32,   // how long packing the call took
+    pub unpack_ns: u32, // how long unpacking the reply's results took
 }
 
 impl Record for BridgeRecord {
     const KIND: u8 = 2;
-    const SIZE: usize = 104;
-    const CAPACITY: usize = 32 * 1024; // about 3.3 MiB per buffer
+    const SIZE: usize = 96;
+    const CAPACITY: usize = 32 * 1024; // about 3 MiB per buffer
     fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.cookie.to_le_bytes());
         out.extend_from_slice(&self.offset.to_le_bytes());
-        for t in self.b.into_iter().chain(self.c) {
+        for t in self.b {
             out.extend_from_slice(&t.to_le_bytes());
         }
         out.extend_from_slice(&self.req_id.to_le_bytes());
@@ -135,6 +138,8 @@ impl Record for BridgeRecord {
         out.extend_from_slice(&self.heartbeats.to_le_bytes());
         out.extend_from_slice(&self.error.to_le_bytes());
         out.extend_from_slice(&[self.op, 0, 0, 0]);
+        out.extend_from_slice(&self.pack_ns.to_le_bytes());
+        out.extend_from_slice(&self.unpack_ns.to_le_bytes());
     }
 }
 

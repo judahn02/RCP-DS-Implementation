@@ -15,9 +15,9 @@ use std::net::{SocketAddr, UdpSocket};
 use std::thread;
 use std::time::Duration;
 
-use super::{Progress, Queue, RpcServer, Runtime, slot};
+use super::{Progress, Queue, RpcServer, Runtime, slot, unpack_call};
 use crate::stubs::{
-    Param, STATUS_ERROR, STATUS_FAILED, STATUS_IN_PROGRESS, STATUS_QUEUED, STATUS_READY, unpack,
+    Param, STATUS_ERROR, STATUS_FAILED, STATUS_IN_PROGRESS, STATUS_QUEUED, STATUS_READY,
 };
 use crate::trace;
 use crate::transport::udp::{self, Header, Packet};
@@ -166,7 +166,7 @@ impl<S> Runtime<S> {
         };
 
         // The call is pack([name, id, args...]), as over TCP. The ID must be the one in the header.
-        let params = unpack(&body);
+        let (params, unpack_ns) = unpack_call(&body);
         let call = params.as_deref().and_then(|params| match params {
             [Param::U8s(name), args @ ..] => Some((std::str::from_utf8(name).ok()?, args)),
             _ => None,
@@ -176,10 +176,11 @@ impl<S> Runtime<S> {
                 match self.issued_id(args) {
                     Some((id, args)) if id == job.id => {
                         self.requests.set(id, Progress::InProgress);
-                        let finished = self.run_call(state, id, name, args, received);
+                        let finished =
+                            self.run_call(state, id, name, args, received, unpack_ns);
                         self.requests.set(id, Progress::Sending);
                         match finished {
-                            Progress::Done(results) => Self::ok_reply(&results),
+                            Progress::Done(results) => Self::ok_reply_traced(id, &results),
                             _ => vec![STATUS_FAILED],
                         }
                     }

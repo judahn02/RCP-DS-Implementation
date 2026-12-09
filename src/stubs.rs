@@ -17,7 +17,7 @@
 
 const ESC: u8 = b'J';
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum Param {
     I32(i32),
     U8s(Box<[u8]>),
@@ -64,23 +64,6 @@ pub fn pack(params: &[Param]) -> Box<[u8]> {
             Param::F64s(v) => v.iter().for_each(|x| push_escaped(&mut out, &x.to_be_bytes())),
             Param::Chars(v) => push_escaped(&mut out, v.as_bytes()),
         }
-    }
-    out.into_boxed_slice()
-}
-
-// The same bytes as pack(head + rest), where packed_rest is pack(rest), made earlier. The format
-// is the parameters one after another, so the two parts only need a J] between them. TCP and UDP
-// use it to pack a call's arguments at the start of the call, before the request ID that goes
-// out with them is known.
-#[cfg_attr(feature = "tcp2", allow(dead_code))] // tcp2 packs the whole call before B1 anyway
-pub fn pack_joined(head: &[Param], packed_rest: &[u8]) -> Box<[u8]> {
-    let mut out = pack(head).into_vec();
-    if !packed_rest.is_empty() {
-        out.reserve(2 + packed_rest.len());
-        if !out.is_empty() {
-            out.extend_from_slice(b"J]");
-        }
-        out.extend_from_slice(packed_rest);
     }
     out.into_boxed_slice()
 }
@@ -299,32 +282,5 @@ impl FromResult for i32 {
             }
             _ => false,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pack_joined_matches_pack() {
-        // 0x4A4A4A4A is "JJJJ", so the ID needs escaping too.
-        for id in [0, 7, -1, 0x4A4A4A4A] {
-            for data in [&b""[..], b"J", b"plain", b"J]J[JJ"] {
-                let head = vec![Param::U8s(b"write".as_slice().into()), Param::I32(id)];
-                let rest = vec![Param::I32(74), Param::U8s(data.into())];
-                let joined = pack_joined(&head, &pack(&rest));
-                assert_eq!(joined, pack(&[head.clone(), rest.clone()].concat()));
-                assert_eq!(unpack(&joined).unwrap().into_vec(), [head, rest].concat());
-            }
-        }
-    }
-
-    #[test]
-    fn pack_joined_with_an_empty_part() {
-        // A flush has no arguments: pack(&[]) is empty, and nothing is added.
-        let head = [Param::U8s(b"flush".as_slice().into()), Param::I32(3)];
-        assert_eq!(pack_joined(&head, &pack(&[])), pack(&head));
-        assert_eq!(pack_joined(&[], &pack(&head)), pack(&head));
     }
 }

@@ -9,8 +9,7 @@ PATH can be trace files (.bin, server or bridge: told apart by their header), fi
 latency logs (*_lat.N.log), or folders, which are searched for both. For example:
   python3 scripts/trace_report.py traces/<time>/ fio_results/<run>/
 
-Prints metrics 0-6 per operation (1-5 for traces made before C0 and C1 were added), a clock check,
-and (with fio logs) the side metric.
+Prints metrics 1-5 per operation, a clock check, and (with fio logs) the side metric.
 Saves trace_stacked.png (needs matplotlib): the mean of each metric, stacked. With fio logs, one
 panel per fio job (randread, randwrite, and the randrw-50-50 mix with a read and a write column),
 each on its own scale; without them, one panel for reads and one for writes. With --csv it also saves the joined table, into --out (default: the first folder given, or the current folder).
@@ -20,8 +19,6 @@ collect_traces.sh, give that VM's clock error bound. A bridge's bound plus the s
 how far off metrics 1 and 4 can be; the report prints it and the plot's legend notes it.
 
 Metrics, in ns from the trace (printed in microseconds):
-  0 encode   B1 - C0   call_traced() called -> about to ask for a request ID (TCP, UDP) or send the
-                       call (TCP2): making the Params from the arguments and packing them
   1 request  S2 - B1   request_id started -> server has the whole call, just before the handler
   2 handler  S3 - S2
   3 idle     S4 - S3   TCP: result ready -> the heartbeat that collects it has arrived
@@ -29,20 +26,28 @@ Metrics, in ns from the trace (printed in microseconds):
                        mostly packing the reply (under TCP that packing is part of metric 4)
   4 return   B4 - S4   -> the bridge has the whole response
   5 ack      B5 - B4
-  6 decode   C1 - B5   unpacking the reply and writing the results out, until call_traced() returns
-  total      C1 - C0   (B5 - B1 for old traces)
-Every transport packs the call before B1 and unpacks the reply after B5 (bridge trace version 2;
-before it, TCP and UDP packed after B2 and TCP unpacked before B4), so metrics 0 and 6 mean the same
-under each. Metrics 1 and 4 use both VMs' clocks; the rest use one clock each.
-Side metric: fio latency - (C1 - C0) summed over the bridge requests that made up the fio I/O
-(B5 - B1 for old traces).
+Metrics 1 and 4 use both VMs' clocks; the rest use one clock each.
+Side metric: fio latency - (B5 - B1) summed over the bridge requests that made up the fio I/O.
 
 The trace files record which transport the build used (TCP, UDP or TCP2). Under UDP and TCP2 the
 report also prints two parts of metric 1 per operation: queue wait (server clock: a request waiting
 for a free worker) and send call (the call on its way to the server). Under UDP these are
 QUEUED -> ASSIGNED and B2 -> S1 (both clocks); under TCP2, S1 -> ASSIGNED and B1 -> B2 (bridge
-clock: writing the call frame). What each B and S point means: udp_design.md section 10,
-tcp2_design.md section 9. Under TCP2 there is no ack, so metric 5 is always 0.
+clock: writing the call frame). What each B and S point means: trace_points.md (and udp_design.md
+section 10, tcp2_design.md section 9). Under TCP2 there is no ack, so metric 5 is always 0.
+
+Pack total (trace version 2): how long the four pack and unpack steps of a request took, added up:
+the bridge packing the call, the server unpacking it, the server packing the reply, the bridge
+unpacking it. Each is timed on its own machine, so the clocks don't matter. It's a separate number,
+not a stage: the steps sit inside different metrics under each transport (trace_points.md).
+Transfer: the call's and the reply's trips between the VMs with the packing inside them taken out,
+so the same thing under every transport:
+  TCP:  call (S1 - B2) - bridge pack     reply (B4 - S4) - server pack - bridge unpack
+  UDP:  call (S1 - B2) - bridge pack     reply (B4 - S4)
+  TCP2: call (S1 - B1)                   reply (B4 - S4)
+For older traces it prints the trips as they are, with what's inside them.
+Saves trace_pack_size.png too (version 2): the pack total against the NBD request's size, in
+64 KiB intervals, for reads and writes.
 """
 import argparse
 import csv
@@ -60,20 +65,23 @@ except ImportError:
 MAGIC = b"RCPTRACE"
 SERVER_KIND, BRIDGE_KIND = 1, 2
 SERVER_DTYPE = np.dtype([("req_id", "<i4"), ("kind", "u1"), ("pad", "V3"), ("t", "<u8")])
-BRIDGE_DTYPE_V1 = np.dtype([
+BRIDGE_FIELDS = [
     ("cookie", "<u8"), ("offset", "<u8"), ("b", "<u8", (7,)), ("req_id", "<i4"),
     ("length", "<u4"), ("heartbeats", "<u2"), ("error", "<u2"), ("op", "u1"), ("pad", "V3"),
-])
-# Version 2 added c: C0 and C1, the RPC call's start and end (src/trace.rs).
-BRIDGE_DTYPE = np.dtype([
-    ("cookie", "<u8"), ("offset", "<u8"), ("b", "<u8", (7,)), ("c", "<u8", (2,)), ("req_id", "<i4"),
-    ("length", "<u4"), ("heartbeats", "<u2"), ("error", "<u2"), ("op", "u1"), ("pad", "V3"),
-])
-DTYPES = {(SERVER_KIND, 1): SERVER_DTYPE, (SERVER_KIND, 2): SERVER_DTYPE,
-          (BRIDGE_KIND, 1): BRIDGE_DTYPE_V1, (BRIDGE_KIND, 2): BRIDGE_DTYPE}
+]
+# Version 2 added the bridge's pack and unpack times (and the server's UNPACK_CALL and PACK_REPLY).
+DTYPES = {
+    (SERVER_KIND, 1): SERVER_DTYPE,
+    (SERVER_KIND, 2): SERVER_DTYPE,
+    (BRIDGE_KIND, 1): np.dtype(BRIDGE_FIELDS),
+    (BRIDGE_KIND, 2): np.dtype(BRIDGE_FIELDS + [("pack_ns", "<u4"), ("unpack_ns", "<u4")]),
+}
 
-# Server event kinds (src/trace.rs). QUEUED and ASSIGNED are UDP only.
-S1, S2, S3, S4, S5, ACK, QUEUED, ASSIGNED = 1, 2, 3, 4, 5, 6, 7, 8
+# Server event kinds (src/trace.rs). QUEUED is UDP only, ASSIGNED UDP and TCP2. UNPACK_CALL and
+# PACK_REPLY (version 2) hold durations, not times.
+S1, S2, S3, S4, S5, ACK, QUEUED, ASSIGNED, UNPACK_CALL, PACK_REPLY = 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
+# The four parts of the pack total, in the order they happen.
+PACK_PARTS = ["bridge pack", "server unpack", "server pack", "bridge unpack"]
 TRANSPORTS = {0: "TCP", 1: "UDP", 2: "TCP2"}
 OPS = {0: "read", 1: "write", 3: "flush"}
 METRICS_TCP = ["1 request", "2 handler", "3 idle", "4 return", "5 ack"]
@@ -81,8 +89,6 @@ METRICS_TCP = ["1 request", "2 handler", "3 idle", "4 return", "5 ack"]
 # it starts going out (under TCP the same packing falls inside metric 4).
 METRICS_UDP = ["1 request", "2 handler", "3 pack reply", "4 return", "5 ack"]
 METRICS = METRICS_TCP  # main() switches it to METRICS_UDP for UDP and TCP2 traces
-# Added around them when the bridge traces have C0 and C1 (version 2).
-ENCODE, DECODE = "0 encode", "6 decode"
 
 
 def read_trace(path):
@@ -227,18 +233,17 @@ def stats_line(name, values_ns):
 def join(bridge, client, server):
     """One row per traced bridge request that has all of S1..S5. Returns a dict of int64 arrays.
     client[i] numbers the bridge trace file (so the client VM) that bridge[i] came from.
-    "queued" and "assigned" are the UDP and TCP2 events, 0 where there are none. With C0 and C1
-    (version 2 bridge traces), also metrics 0 and 6, and only calls that finished (C1 set) count."""
-    has_call = "c" in bridge.dtype.names
+    "queued" and "assigned" are the UDP and TCP2 events, 0 where there are none. With version 2
+    traces, also the four pack parts and "pack total" (server parts 0 where missing)."""
     times = {}
-    for kind in (S1, S2, S3, S4, S5, ACK, QUEUED, ASSIGNED):
+    for kind in (S1, S2, S3, S4, S5, ACK, QUEUED, ASSIGNED, UNPACK_CALL, PACK_REPLY):
         events = server[server["kind"] == kind]
         times[kind] = dict(zip(events["req_id"].tolist(), events["t"].tolist()))
 
     keep, s = [], {k: [] for k in (S1, S2, S3, S4, S5)}
     for i, row in enumerate(bridge):
         rid = int(row["req_id"])
-        if row["op"] not in OPS or rid < 0 or row["b"][5] == 0 or (has_call and row["c"][1] == 0):
+        if row["op"] not in OPS or rid < 0 or row["b"][5] == 0:
             continue
         if all(rid in times[k] for k in s):
             keep.append(i)
@@ -247,9 +252,6 @@ def join(bridge, client, server):
     rows = bridge[keep]
     b = rows["b"].astype(np.int64)
     t = {f"B{i}": b[:, i] for i in range(7)}
-    if has_call:
-        c = rows["c"].astype(np.int64)
-        t["C0"], t["C1"] = c[:, 0], c[:, 1]
     t.update({f"S{k}": np.array(v, dtype=np.int64) for k, v in s.items()})
     ids = rows["req_id"].tolist()
     t["queued"] = np.array([times[QUEUED].get(r, 0) for r in ids], dtype=np.int64)
@@ -263,31 +265,45 @@ def join(bridge, client, server):
     t["error"] = rows["error"].astype(np.int64)
     t["1 request"] = t["S2"] - t["B1"]
     t["2 handler"] = t["S3"] - t["S2"]
-    t[next(m for m in METRICS if m.startswith("3 "))] = t["S4"] - t["S3"]  # "3 idle" or "3 pack reply"
+    t[METRICS[2]] = t["S4"] - t["S3"]
     t["4 return"] = t["B4"] - t["S4"]
     t["5 ack"] = t["B5"] - t["B4"]
     t["total"] = t["B5"] - t["B1"]
-    if has_call:
-        t[ENCODE] = t["B1"] - t["C0"]
-        t[DECODE] = t["C1"] - t["B5"]
-        t["total"] = t["C1"] - t["C0"]
+    if "pack_ns" in rows.dtype.names:
+        t["bridge pack"] = rows["pack_ns"].astype(np.int64)
+        t["server unpack"] = np.array([times[UNPACK_CALL].get(r, 0) for r in ids], dtype=np.int64)
+        t["server pack"] = np.array([times[PACK_REPLY].get(r, 0) for r in ids], dtype=np.int64)
+        t["bridge unpack"] = rows["unpack_ns"].astype(np.int64)
+        t["pack total"] = sum(t[p] for p in PACK_PARTS)
     return t
 
 
+def trips(t, transport):
+    """The call's and the reply's trips between the VMs, (call, reply, note), in ns per request.
+    With the pack parts (version 2), the packing inside each trip is taken out, so they are pure
+    transfer under every transport; without them, note says what else is inside."""
+    if transport == "TCP2":
+        return t["S1"] - t["B1"], t["B4"] - t["S4"], "pure transfer"
+    call, reply = t["S1"] - t["B2"], t["B4"] - t["S4"]
+    if "pack total" in t:
+        call = call - t["bridge pack"]
+        if transport == "TCP":
+            reply = reply - t["server pack"] - t["bridge unpack"]
+        return call, reply, "packing taken out"
+    if transport == "TCP":
+        return call, reply, "call includes bridge packing; reply includes server packing and bridge unpacking"
+    return call, reply, "call includes bridge packing"
+
+
 def side_metric(bridge, fio):
-    """For each fio I/O, its latency minus the bridge's RPC time (C1 - C0; B5 - B1 for old traces)
-    of the NBD requests it became. The kernel may split one fio I/O into several NBD requests, so
-    pieces are followed by offset."""
-    if "c" in bridge.dtype.names:
-        start, end = bridge["c"][:, 0].astype(np.int64), bridge["c"][:, 1].astype(np.int64)
-    else:
-        start, end = bridge["b"][:, 1].astype(np.int64), bridge["b"][:, 5].astype(np.int64)
+    """For each fio I/O, its latency minus the bridge time (B5 - B1) of the NBD requests it became.
+    The kernel may split one fio I/O into several NBD requests, so pieces are followed by offset."""
     index = {}
     for i, row in enumerate(bridge):
-        if row["op"] in (0, 1) and end[i]:
+        if row["op"] in (0, 1) and row["b"][5]:
             index.setdefault((int(row["op"]), int(row["offset"])), []).append(i)
     b0 = bridge["b"][:, 0].astype(np.int64)
-    span = end - start
+    span = bridge["b"][:, 5].astype(np.int64) - bridge["b"][:, 1].astype(np.int64)
     slack = 2_000_000  # fio's completion times are whole milliseconds
 
     out, unmatched = [], 0
@@ -313,17 +329,7 @@ def side_metric(bridge, fio):
     return np.array(out, dtype=np.int64).reshape(-1, 3), unmatched
 
 
-# One colour per metric, by position in METRICS_TCP / METRICS_UDP; encode and decode have their own.
 COLORS = ["#534AB7", "#1D9E75", "#BA7517", "#D85A30", "#D4537E"]
-ENCODE_COLOR, DECODE_COLOR = "#378ADD", "#97C459"
-
-
-def metric_colors():
-    """The colour of each metric in METRICS, in order."""
-    middle = [m for m in METRICS if m not in (ENCODE, DECODE)]
-    colors = dict(zip(middle, COLORS))
-    colors.update({ENCODE: ENCODE_COLOR, DECODE: DECODE_COLOR})
-    return [colors[m] for m in METRICS]
 
 
 def pyplot():
@@ -337,8 +343,68 @@ def pyplot():
         return None
 
 
+BIN = 64 * 1024  # the size graph's interval
+
+
+def size_bins(length):
+    """Index of each request's 64 KiB interval: (0, 64 KiB] is 0, (64, 128] is 1, and so on."""
+    return (length - 1) // BIN
+
+
+def size_rows(t, op, values):
+    """Per 64 KiB interval for one operation: (index, n, mean, p10, p50, p90) of values, in ns.
+    Intervals with fewer than 5 requests are left out."""
+    mask = t["op"] == op
+    bins, v = size_bins(t["length"][mask]), values[mask]
+    rows = []
+    for b in np.unique(bins):
+        x = v[bins == b]
+        if len(x) >= 5:
+            rows.append((int(b), len(x), x.mean(), pct(x, 10), pct(x, 50), pct(x, 90)))
+    return rows
+
+
+def plot_pack_size(plt, t, out_dir, transport):
+    """The pack total against the NBD request's size: per 64 KiB interval, the median (dot), the
+    10th to 90th percentiles (bar) and the mean (cross, dashed), reads and writes side by side.
+    The mean can fall outside the bar when a few requests in the interval were very slow."""
+    fig, ax = plt.subplots(figsize=(10, 5.5))
+    any_rows = False
+    for op, color, shift in ((0, "#534AB7", -0.12), (1, "#D85A30", 0.12)):
+        rows = size_rows(t, op, t["pack total"])
+        if not rows:
+            continue
+        any_rows = True
+        x = np.array([b + 0.5 + shift for b, *_ in rows]) * BIN / 1024
+        mean, p10, p50, p90 = (np.array([r[i] for r in rows]) / 1000 for i in (2, 3, 4, 5))
+        ax.errorbar(x, p50, yerr=[p50 - p10, p90 - p50], fmt="o-", color=color, capsize=3,
+                    markersize=5, linewidth=1.5,
+                    label=f"{OPS[op]}s: median, bar 10th to 90th percentile")
+        ax.plot(x, mean, "x--", color=color, linewidth=1, markersize=6, alpha=0.8,
+                label=f"{OPS[op]}s: mean")
+    if not any_rows:
+        plt.close(fig)
+        return None
+    edges = np.arange(0, 1024 + 1, BIN // 1024)
+    ax.set_xticks(edges[::2])
+    ax.set_xlim(0, edges[-1])
+    for e in edges:
+        ax.axvline(e, color="#dddddd", linewidth=0.8, zorder=0)
+    ax.set_ylim(bottom=0)
+    ax.set_xlabel("NBD request size (KiB), in 64 KiB intervals")
+    ax.set_ylabel("pack total (us)")
+    ax.set_title(f"Packing and unpacking time per request by size ({transport})\n"
+                 "bridge pack + server unpack + server pack + bridge unpack", fontsize=11)
+    ax.legend(loc="upper left", fontsize=9)
+    fig.tight_layout()
+    path = out_dir / "trace_pack_size.png"
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    return path
+
+
 def plot_stacked(plt, t, out_dir, clients, bounds, sigmas, jobs, transport):
-    """Mean time in each metric (0-6, or 1-5 for old traces), stacked. With fio logs, one panel per fio job, showing
+    """Mean time in each of metrics 1-5, stacked. With fio logs, one panel per fio job, showing
     the operations that job made (randrw-50-50: a read and a write column). Without them, one panel
     for reads and one for writes. Each panel has its own scale, since totals can differ a lot.
     The legend notes each client's clock bound (bounds/sigmas in ns, None when unknown), which
@@ -367,7 +433,7 @@ def plot_stacked(plt, t, out_dir, clients, bounds, sigmas, jobs, transport):
         top = 0.0
         for x, col in enumerate(means):
             bottom = 0.0
-            for v, c in zip(col, metric_colors()):
+            for v, c in zip(col, COLORS):
                 bar = ax.bar(x, v / scale, bottom=bottom, color=c, width=0.55)
                 if len(bars) < len(METRICS):  # one handle per stage for the legend
                     bars.append(bar)
@@ -412,12 +478,12 @@ def dump(path):
         for r in records:
             w.writerow([r["req_id"], r["kind"], r["t"]])
     else:
-        calls = ["C0", "C1"] if "c" in records.dtype.names else []
+        packs = ["pack_ns", "unpack_ns"] if "pack_ns" in records.dtype.names else []
         w.writerow(["cookie", "op", "offset", "length", "req_id", "heartbeats", "error"]
-                   + [f"B{i}" for i in range(7)] + calls)
+                   + [f"B{i}" for i in range(7)] + packs)
         for r in records:
             w.writerow([r["cookie"], r["op"], r["offset"], r["length"], r["req_id"], r["heartbeats"],
-                        r["error"]] + list(r["b"]) + (list(r["c"]) if calls else []))
+                        r["error"]] + list(r["b"]) + [r[k] for k in packs])
     print(f"# {len(records)} records, {dropped} dropped, {transport}", file=sys.stderr)
 
 
@@ -447,7 +513,7 @@ def main():
             server_dirs.append(p.parent)
         else:
             if bridges and records.dtype != bridges[0].dtype:
-                sys.exit("these bridge traces come from builds before and after C0 and C1 were added: "
+                sys.exit("these bridge traces come from builds before and after trace version 2: "
                          "report on one run at a time")
             bridges.append(records)
             bridge_dirs.append(p.parent)
@@ -467,12 +533,6 @@ def main():
     tcp2 = transport == "TCP2"
     global METRICS
     METRICS = METRICS_TCP if transport == "TCP" else METRICS_UDP
-    has_call = "c" in bridges[0].dtype.names
-    if has_call:
-        METRICS = [ENCODE] + METRICS + [DECODE]
-    else:
-        print("(bridge traces from before C0 and C1 were added: metrics 1-5 only, and where the "
-              "bridge packs and unpacks differs by transport)")
     # One client per folder (collect_traces.sh makes one per VM, named by its IP).
     client_dirs = list(dict.fromkeys(bridge_dirs))
     clients = [d.name for d in client_dirs]
@@ -517,26 +577,50 @@ def main():
             queued = mask & (t["assigned"] > 0)
             print(stats_line("queue wait", (t["assigned"] - t["S1"])[queued]))
             print(stats_line("send call", (t["B2"] - t["B1"])[mask]))
-        if has_call:
-            print(stats_line("before C0", (t["C0"] - t["B0"])[mask]))
-            print(stats_line("after C1", (t["B6"] - t["C1"])[mask]))
-        else:
-            print(stats_line("before B1", (t["B1"] - t["B0"])[mask]))
-            print(stats_line("after B5", (t["B6"] - t["B5"])[mask]))
+        print(stats_line("before B1", (t["B1"] - t["B0"])[mask]))
+        print(stats_line("after B5", (t["B6"] - t["B5"])[mask]))
+        if "pack total" in t:
+            print(stats_line("pack total", t["pack total"][mask]))
+            for part in PACK_PARTS:
+                print(stats_line(f" {part}", t[part][mask]))
 
     # Means per fio job: the numbers in the plot.
     if jobs:
         print(f"\nmeans per fio job (us; the plot's numbers)")
-        print(f"  {'job':<16}{'op':<7}{'n':>7}" + "".join(f"{m:>13}" for m in METRICS + ["total"]))
+        print(f"  {'job':<16}{'op':<7}{'n':>7}" + "".join(f"{m:>11}" for m in METRICS + ["total"]))
         for i, job in enumerate(jobs):
             for op in (0, 1):
                 mask = (t["job"] == i) & (t["op"] == op)
                 if mask.any():
                     print(f"  {job['name']:<16}{OPS[op]:<7}{int(mask.sum()):>7}"
-                          + "".join(f"{t[m][mask].mean() / 1000:>13.1f}" for m in METRICS + ["total"]))
+                          + "".join(f"{t[m][mask].mean() / 1000:>11.1f}" for m in METRICS + ["total"]))
         outside = int((t["job"] < 0).sum())
         if outside:
             print(f"  ({outside} requests fell outside every job's time window)")
+
+    # The trips between the VMs: how long the call and the reply took to cross. The one carrying
+    # the data (a write's call, a read's reply) also gets a rate.
+    call, reply, note = trips(t, transport)
+    print(f"\ntrips between the VMs ({note}; us)")
+    print(f"  {'op':<7}{'trip':<7}{'n':>7}{'mean':>10}{'median':>10}{'mean size':>12}{'data rate':>13}")
+    for op in (1, 0):
+        mask = t["op"] == op
+        if not mask.any():
+            continue
+        size = t["length"][mask]
+        for trip, x, data in (("call", call[mask], op == 1), ("reply", reply[mask], op == 0)):
+            rate = f"{size.sum() / x.sum() * 1e9 / 2**20:.0f} MiB/s" if data and x.sum() > 0 else ""
+            print(f"  {OPS[op]:<7}{trip:<7}{len(x):>7}{x.mean() / 1000:>10.1f}{np.median(x) / 1000:>10.1f}"
+                  f"{size.mean() / 1024:>8.0f} KiB{rate:>13}")
+
+    # The pack total by request size: the numbers in trace_pack_size.png.
+    if "pack total" in t:
+        print(f"\npack total by NBD request size (us; trace_pack_size.png)")
+        print(f"  {'op':<7}{'size (KiB)':<14}{'n':>7}{'mean':>10}{'p10':>10}{'median':>10}{'p90':>10}")
+        for op in (0, 1):
+            for b, n, *values in size_rows(t, op, t["pack total"]):
+                lo, hi = b * BIN // 1024, (b + 1) * BIN // 1024
+                print(f"  {OPS[op]:<7}{f'{lo}-{hi}':<14}{n:>7}" + "".join(f"{v / 1000:>10.1f}" for v in values))
 
     # Clock bounds from chrony. A bridge's error and the server's add up in metrics 1 and 4.
     server_clock = [c for c in map(read_chrony, dict.fromkeys(server_dirs)) if c]
@@ -616,8 +700,7 @@ def main():
 
     if len(fio):
         side, unmatched = side_metric(bridge, fio)
-        span = "C1 - C0" if has_call else "B5 - B1"
-        print(f"\nside metric: fio latency - bridge RPC time ({span}); {len(side)} fio I/Os matched, "
+        print(f"\nside metric: fio latency - bridge RPC time (B5 - B1); {len(side)} fio I/Os matched, "
               f"{unmatched} not matched  (times in us)")
         print(header)
         for ddir, name in ((0, "read"), (1, "write")):
@@ -634,11 +717,15 @@ def main():
         path = plot_stacked(plt, t, out_dir, clients, bounds, sigmas, jobs, transport)
         if path:
             saved.append(path)
+        if "pack total" in t:
+            path = plot_pack_size(plt, t, out_dir, transport)
+            if path:
+                saved.append(path)
     if args.csv:
         path = out_dir / "trace_joined.csv"
         cols = ["req_id", "client", "job", "op", "offset", "length", "heartbeats", "error"] + [f"B{i}" for i in range(7)] \
-            + (["C0", "C1"] if has_call else []) + [f"S{k}" for k in (S1, S2, S3, S4, S5)] + (["queued", "assigned"] if udp else ["assigned"] if tcp2 else []) \
-            + METRICS + ["total"]
+            + [f"S{k}" for k in (S1, S2, S3, S4, S5)] + (["queued", "assigned"] if udp else ["assigned"] if tcp2 else []) \
+            + METRICS + ["total"] + (PACK_PARTS + ["pack total"] if "pack total" in t else [])
         with open(path, "w", newline="") as f:
             w = csv.writer(f)
             w.writerow(cols)

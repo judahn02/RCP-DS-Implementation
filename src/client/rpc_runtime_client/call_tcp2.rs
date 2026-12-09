@@ -9,8 +9,8 @@
 use std::io;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 
-use super::{CALL_TIMEOUT, CallTrace, RpcError};
-use crate::stubs::{Param, STATUS_FAILED, STATUS_OK, pack, unpack};
+use super::{CALL_TIMEOUT, CallTrace, RpcError, pack_traced, unpack_traced};
+use crate::stubs::{Param, STATUS_FAILED, STATUS_OK};
 use crate::trace::now_ns;
 use crate::transport::tcp2::{self, HELLO_WAIT};
 
@@ -58,7 +58,7 @@ impl Link {
     ) -> Result<Box<[Param]>, RpcError> {
         let mut request = vec![Param::U8s(name.as_bytes().into())];
         request.extend(args);
-        let body = pack(&request);
+        let body = pack_traced(&request, &mut trace);
 
         // Only a connection that was working when the call started is worth a second try: if
         // there was none, this attempt has just failed to connect, and so would the next.
@@ -115,7 +115,7 @@ impl Link {
             return Err(Failure::Call(RpcError::BadReply));
         };
         match status {
-            STATUS_OK => unpack(results).ok_or(Failure::Call(RpcError::BadReply)),
+            STATUS_OK => unpack_traced(results, trace).ok_or(Failure::Call(RpcError::BadReply)),
             STATUS_FAILED => Err(Failure::Call(RpcError::Failed)),
             _ => Err(Failure::Call(RpcError::Rejected)),
         }

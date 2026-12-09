@@ -6,7 +6,7 @@
 use super::requests::{Progress, RequestTable};
 use super::slots::{Handler, SLOT_COUNT, slot};
 
-use crate::stubs::{Param, STATUS_OK, pack};
+use crate::stubs::{Param, STATUS_OK, pack, unpack};
 use crate::trace;
 
 #[cfg(any(feature = "udp", feature = "tcp2"))]
@@ -150,6 +150,7 @@ impl<S> Runtime<S> {
 
     // Runs a call that has been accepted and returns how it ended: Done(results) or Failed.
     // Writes the trace events around the handler. received: when the whole call had arrived.
+    // unpack_ns: how long unpacking the call took (from unpack_call).
     fn run_call(
         &self,
         state: &mut S,
@@ -157,9 +158,11 @@ impl<S> Runtime<S> {
         name: &str,
         args: &[Param],
         received: u64,
+        unpack_ns: u64,
     ) -> Progress {
         if trace::server_on() {
             trace::server_event(id, trace::CALL_RECEIVED, received);
+            trace::server_event(id, trace::UNPACK_CALL, unpack_ns);
             trace::server_event(id, trace::HANDLER_START, trace::now_ns());
         }
         let finished = match self.dispatch(state, name, args) {
@@ -186,4 +189,26 @@ impl<S> Runtime<S> {
     fn ok_reply(results: &[Param]) -> Vec<u8> {
         [&[STATUS_OK][..], &pack(results)].concat()
     }
+
+    // ok_reply for call id's results. When tracing, records how long it took as PACK_REPLY.
+    fn ok_reply_traced(id: i32, results: &[Param]) -> Vec<u8> {
+        if !trace::server_on() {
+            return Self::ok_reply(results);
+        }
+        let start = trace::now_ns();
+        let reply = Self::ok_reply(results);
+        trace::server_event(id, trace::PACK_REPLY, trace::now_ns().saturating_sub(start));
+        reply
+    }
+}
+
+// Unpacks a call's body. When tracing, also returns how long that took in ns (0 when not), for
+// run_call to record as UNPACK_CALL once the call's ID is known.
+fn unpack_call(body: &[u8]) -> (Option<Box<[Param]>>, u64) {
+    if !trace::server_on() {
+        return (unpack(body), 0);
+    }
+    let start = trace::now_ns();
+    let params = unpack(body);
+    (params, trace::now_ns().saturating_sub(start))
 }

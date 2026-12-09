@@ -14,9 +14,9 @@ use std::io;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
-use super::{CALL_TIMEOUT, CallTrace, RpcError};
+use super::{CALL_TIMEOUT, CallTrace, RpcError, pack_traced, unpack_traced};
 use crate::stubs::{
-    Param, STATUS_ERROR, STATUS_FAILED, STATUS_IN_PROGRESS, STATUS_OK, STATUS_READY, pack, pack_joined, unpack,
+    Param, STATUS_ERROR, STATUS_FAILED, STATUS_IN_PROGRESS, STATUS_OK, STATUS_READY,
 };
 use crate::trace::now_ns;
 use crate::transport::udp::{self, Ack, Header, Incoming, Outgoing, Packet};
@@ -105,10 +105,6 @@ impl Link {
         let mut heard = started; // the last time the server sent anything at all
         let mut buf = vec![0u8; udp::MAX_DATAGRAM + 1];
         let silent = || io::Error::new(io::ErrorKind::TimedOut, "the server stopped answering");
-        // Pack the arguments first, before B1, as every transport does, so packing is timed the
-        // same way under each. [name, id] goes in front once the ID is known.
-        let packed_args = pack(&args);
-        drop(args);
         if let Some(t) = trace.as_deref_mut() {
             t.request_id_start = now_ns();
         }
@@ -201,9 +197,9 @@ impl Link {
         }
 
         // ---- 2 and 3. The call out, the reply back ----
-        let head = [Param::U8s(name.as_bytes().into()), Param::I32(id)];
-        let mut out = Outgoing::new(pack_joined(&head, &packed_args).into_vec(), Instant::now());
-        drop(packed_args);
+        let mut request = vec![Param::U8s(name.as_bytes().into()), Param::I32(id)];
+        request.extend(args);
+        let mut out = Outgoing::new(pack_traced(&request, &mut trace).into_vec(), Instant::now());
         let mut inc = Incoming::new();
         // The server has the whole call: stop sending it.
         let mut accepted = false;
@@ -317,7 +313,7 @@ impl Link {
             return Err(RpcError::BadReply);
         };
         match status {
-            STATUS_OK => unpack(results).ok_or(RpcError::BadReply),
+            STATUS_OK => unpack_traced(results, &mut trace).ok_or(RpcError::BadReply),
             STATUS_FAILED => Err(RpcError::Failed),
             _ => Err(RpcError::Rejected),
         }
