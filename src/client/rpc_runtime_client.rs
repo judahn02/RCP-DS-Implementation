@@ -6,6 +6,7 @@ use std::io;
 use std::time::Duration;
 
 use crate::stubs::{FromResult, ToParams};
+use crate::trace::now_ns;
 
 // The front ends.
 #[cfg(not(any(feature = "udp", feature = "tcp2")))]
@@ -29,15 +30,17 @@ pub struct RpcClient {
     link: Link,
 }
 
-// Timestamps from one call, for tracing (B1..B5 in testing.md), as wall-clock ns.
+// Timestamps from one call, for tracing (C0, B1..B5, C1 in testing.md), as wall-clock ns.
 #[derive(Clone, Copy)]
 pub struct CallTrace {
     pub req_id: i32,            // -1 until the server hands out an ID
+    pub call_start: u64,        // C0: call_traced() has been called
     pub request_id_start: u64,  // B1: before connecting to ask for a request ID
     pub call_sent: u64,         // B2: connected, the call starts going out
     pub heartbeat_sent: u64,    // B3: connected, the last heartbeat starts going out
     pub result_received: u64,   // B4: the whole response has been read
     pub ack_sent: u64,          // B5: the ack has been written
+    pub call_end: u64,          // C1: the results are unpacked and written out; 0 if the call failed
     pub heartbeats: u16,
 }
 
@@ -45,11 +48,13 @@ impl Default for CallTrace {
     fn default() -> Self {
         CallTrace {
             req_id: -1,
+            call_start: 0,
             request_id_start: 0,
             call_sent: 0,
             heartbeat_sent: 0,
             result_received: 0,
             ack_sent: 0,
+            call_end: 0,
             heartbeats: 0,
         }
     }
@@ -93,14 +98,26 @@ impl RpcClient {
     }
 
     // Like call(), and if trace is given, fills it in with the call's timestamps (see CallTrace).
+    // C0 -> B1 is encoding the call (making the Params, then packing them) and B5 -> C1 decoding
+    // the reply (unpacking it, then writing it into out). Every transport packs before B1 and
+    // unpacks after B5, so these two mean the same under each.
     pub fn call_traced<A: ToParams, R: FromResult>(
         &mut self,
         name: &str,
         args: A,
         out: &mut R,
-        trace: Option<&mut CallTrace>,
+        mut trace: Option<&mut CallTrace>,
     ) -> Result<(), RpcError> {
-        let results = self.link.exchange(name, args.to_params(), trace)?;
-        if out.write_from(&results) { Ok(()) } else { Err(RpcError::BadReply) }
+        if let Some(t) = trace.as_deref_mut() {
+            t.call_start = now_ns();
+        }
+        let results = self.link.exchange(name, args.to_params(), trace.as_deref_mut())?;
+        if !out.write_from(&results) {
+            return Err(RpcError::BadReply);
+        }
+        if let Some(t) = trace {
+            t.call_end = now_ns();
+        }
+        Ok(())
     }
 }

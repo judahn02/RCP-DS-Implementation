@@ -194,9 +194,11 @@ The transport byte in the trace file header becomes 2 for tcp2. The record forma
 
 | Point | tcp2 meaning |
 |---|---|
-| B1 | the call frame starts going out |
+| C0 | `call_traced()` called (every transport) |
+| B1 | the call frame starts going out (after packing) |
 | B2, B3 | the call frame is written (B3 = B2: nothing is accepted separately) |
-| B4, B5 | the result frame is read (B5 = B4: there is no ack) |
+| B4, B5 | the result frame is read (B5 = B4: there is no ack), before unpacking |
+| C1 | the results are unpacked and written out (every transport) |
 | S1 CALL_RECEIVED | the reader has the whole frame |
 | ASSIGNED (8) | a worker took the job off the queue |
 | S2, S3 | handler start, done |
@@ -207,12 +209,15 @@ The transport byte in the trace file header becomes 2 for tcp2. The record forma
 
 **In `trace_report.py`:**
 
+- Metric 0 (encode, C0 → B1) and metric 6 (decode, B5 → C1) are the bridge packing and unpacking,
+  the same under every transport since bridge trace version 2.
 - Metric 3 is "3 pack reply", as for UDP.
 - Metric 5 is always 0.
 - Per operation it adds **queue wait** (ASSIGNED − S1, server clock) and **send call** (B2 − B1,
   bridge clock).
 - The clock check uses flushes, whose call and reply frames are both tiny:
-  ((S1 − B1) − (B4 − S4)) / 2.
+  ((S1 − B1) − (B4 − S4)) / 2. fio on the raw device sends no flushes, so without them it compares
+  the median read call frame (B1 → S1) with the median write result frame (S4 → B4), also tiny.
 
 ## 10. Constants
 

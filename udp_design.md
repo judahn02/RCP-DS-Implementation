@@ -301,7 +301,9 @@ Same record formats; the spare byte in the trace file header records the transpo
 | S5 | result written | last result piece sent the first time |
 | ACK_RECEIVED | ack read | final result ack in |
 
-Metrics keep their definitions. Under UDP, metric 3 (S4 − S3) has no heartbeat wait in it: it
+Metrics keep their definitions. Since bridge trace version 2, the call's arguments are packed
+before B1 and the reply unpacked after B5, under TCP too, and the report adds metric 0 (encode,
+C0 → B1) and metric 6 (decode, B5 → C1); see testing.md. Under UDP, metric 3 (S4 − S3) has no heartbeat wait in it: it
 is the worker packing the reply before the first piece goes out, so the report calls it
 **3 pack reply** (TCP packs inside metric 4; compare reads by metrics 3 + 4). The report adds
 **queue wait** = ASSIGNED − QUEUED (server clock) and **send call** = S1 − B2 (both clocks) per

@@ -324,6 +324,7 @@ fn transmission(client: &mut RpcClient, stream: &mut TcpStream) -> io::Result<()
 						call.ack_sent,
 						now_ns(), // B6: the reply has been written to the kernel
 					],
+					c: [call.call_start, call.call_end],
 					req_id: call.req_id,
 					length: request.length,
 					heartbeats: call.heartbeats,
