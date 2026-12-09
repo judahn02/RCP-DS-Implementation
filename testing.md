@@ -31,9 +31,9 @@ All use `direct=1` (skips the client's page cache), queue depth 16 and 30 s per 
 | Two clients at once | Shows how the server copes with more than one client | `scripts/run_clients.sh` with both client VMs | – |
 | TCP vs UDP | Shows what the UDP switch changes | Same jobs before and after; overlay the latency CDFs | – |
 
-## Planned: request timeline metrics
+## Request timeline tracing
 
-Not built yet. Each request gets timestamps on the bridge (B) and the server (S), as wall-clock nanoseconds, so the time spent in each stage can be shown on a timeline.
+Each request gets timestamps on the bridge (B) and the server (S), as wall-clock nanoseconds, so the time spent in each stage can be shown on a timeline. Tracing is off unless asked for (`--trace <file>` on `server` and `nbd`, or `TRACE=1` in the scripts).
 
 | # | Metric | From → to | Clock(s) |
 |---|---|---|---|
@@ -44,8 +44,9 @@ Not built yet. Each request gets timestamps on the bridge (B) and the server (S)
 | 5 | Ack | B4 → ack sent (B5) | bridge only |
 
 - Earlier heartbeats that got IN_PROGRESS fall inside Idle.
-- Metrics 1 and 4 compare timestamps from two VMs, so the VM clocks must be synced (see below).
-- Check: metrics 1–5 should add up to B1 → B5 measured on the bridge's clock alone. If they don't, the clocks have drifted apart.
+- Metrics 1 and 4 compare timestamps from two VMs, so the VM clocks must be synced (see below). A clock offset makes one of them longer and the other shorter by the same amount, so metrics 1–5 always add up to B1 → B5 and that sum can't reveal it.
+- Clock check instead: for writes and flushes, the final heartbeat and its reply are both small, so they should take about as long each way. Half the difference, ((S4 − B3) − (B4 − S5)) / 2, estimates the server's clock minus the bridge's. It also picks up any real difference between the two directions: on one machine (true offset 0) it measured about 6 µs, mostly the server accepting the connection. A metric 1 or 4 below zero means the clocks are off.
+- Other timestamps: B0 (NBD request read), B2 (the call starts going out, after connecting), B3 (the last heartbeat starts going out, after connecting), B6 (NBD reply written), S1 (whole call read), S5 (result reply written), plus when the server reads the ack.
 - Side metric, for notes only: fio's latency − (B1 → B5). This covers the kernel, queueing in the socket, NBD decoding before B1 and the NBD reply after B5. Measure it at `iodepth=1` to get the fixed kernel cost without queueing; at higher depths the extra is time spent waiting for the bridge.
 
 ### Syncing the VM clocks to the Proxmox host
@@ -59,4 +60,23 @@ echo 'refclock PHC /dev/ptp0 poll 2 prefer' > /etc/chrony/conf.d/ptp_kvm.conf
 systemctl restart chrony
 ```
 
-Check with `chronyc sources` (the `PHC0` line should be marked `*`) and `chronyc tracking` (`System time` is the offset from the host). Record that offset with each test run.
+Check with `chronyc sources` (the `PHC0` line should be marked `*`) and `chronyc tracking` (`System time` is the offset from the host). `scripts/collect_traces.sh` saves both `chronyc tracking` and `chronyc sourcestats` from every VM with each run's traces. From them, `trace_report.py` works out each VM's worst-case error, |System time| + Root dispersion + ½ Root delay, and a typical spread, 3 × the PHC0 Std Dev. A bridge's bound plus the server's is how far off metrics 1 and 4 can be.
+
+### Running a traced test
+
+1. Server VM: `TRACE=1 scripts/server.sh`
+2. Here: `TRACE=1 scripts/run_clients.sh attach`, then `TRACE=1 scripts/run_clients.sh fio` (fio also writes per-I/O logs, copied back to `fio_results/<run>/`), then `scripts/run_clients.sh detach`.
+3. Here, a second or more after the run: `scripts/collect_traces.sh` copies the trace files and a chrony snapshot from every VM to `traces/<time>/<vm ip>/`. The snapshot is taken at collection time, so collect soon after the run.
+4. `python3 scripts/trace_report.py traces/<time>/ fio_results/<run>/` prints:
+   - metrics 1–5 per operation (mean, p50, p99, p99.9);
+   - the chrony clock bounds;
+   - the clock check for each client, next to its bound;
+   - the side metric.
+
+   It saves `trace_stacked.png`: the mean time in each of metrics 1–5, stacked, with reads and writes in side-by-side panels. Each panel has its own scale (µs or ms) because their totals can differ a lot, so compare the panels by the total printed above each bar, not by bar height. The legend notes each client's clock bound, which applies to metrics 1 and 4. Options:
+   - `--csv` saves the joined table;
+   - `--dump <file>.bin` prints one trace file as CSV.
+
+   It needs numpy and matplotlib.
+
+How it works: the server and bridge push fixed-size records into pre-allocated buffers (4 per process); a writer thread appends full buffers to the file as raw bytes every second. Trace files go to `/dev/shm` (RAM), so trace writes never touch the disk. If every buffer is ever full, records are dropped and the report shows how many. Measured locally: 10,000 4 KiB writes took 2.73 s untraced and 2.75 s traced (about 2 µs per request, within run-to-run noise).

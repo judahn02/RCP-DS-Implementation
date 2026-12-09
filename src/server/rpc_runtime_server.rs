@@ -10,6 +10,7 @@ use crate::stubs::{
     Param, STATUS_ACCEPTED, STATUS_ERROR, STATUS_FAILED, STATUS_IN_PROGRESS, STATUS_OK, pack, read_frame,
     unpack, write_frame,
 };
+use crate::trace;
 
 // A client opens a connection, sends one request, and closes it.
 // TCP message framing, both directions: a 4-byte big-endian length, then that many bytes.
@@ -156,6 +157,8 @@ impl<S> Runtime<S> {
 
         // Connected and closed without sending a request: nothing to do.
         let Some(body) = read_frame(&mut stream)? else { return Ok(()) };
+        // When the whole request (data included) had arrived. Only used when tracing.
+        let received = if trace::server_on() { trace::now_ns() } else { 0 };
 
         let params = unpack(&body);
         let request = params.as_deref().and_then(|params| match params {
@@ -173,13 +176,14 @@ impl<S> Runtime<S> {
                 };
                 write_frame(&mut stream, &reply)
             }
-            "heartbeat" => self.heartbeat(&mut stream, args),
-            _ => self.call(state, &mut stream, name, args),
+            "heartbeat" => self.heartbeat(&mut stream, args, received),
+            _ => self.call(state, &mut stream, name, args, received),
         }
     }
 
     // Accepts a function call, then runs it. The result waits in progress for a heartbeat.
-    fn call(&self, state: &mut S, stream: &mut TcpStream, name: &str, args: &[Param]) -> io::Result<()> {
+    // received: when the call had been read (for tracing).
+    fn call(&self, state: &mut S, stream: &mut TcpStream, name: &str, args: &[Param], received: u64) -> io::Result<()> {
         let Some((id, args)) = self.issued_id(args) else { return write_frame(stream, &[STATUS_ERROR]) };
         if slot(name).is_none() {
             return write_frame(stream, &[STATUS_ERROR]);
@@ -195,16 +199,26 @@ impl<S> Runtime<S> {
         let _ = write_frame(stream, &[STATUS_ACCEPTED]);
         let _ = stream.shutdown(Shutdown::Both);
 
+        if trace::server_on() {
+            trace::server_event(id, trace::CALL_RECEIVED, received);
+            trace::server_event(id, trace::HANDLER_START, trace::now_ns());
+        }
         let finished = match self.dispatch(state, name, args) {
             Some(results) => Progress::Done(results),
             None => Progress::Failed,
         };
+        // Taken before finish(): once the result is stored, a heartbeat can collect it,
+        // and its timestamp must not come before this one.
+        if trace::server_on() {
+            trace::server_event(id, trace::HANDLER_DONE, trace::now_ns());
+        }
         self.requests.finish(id, finished);
         Ok(())
     }
 
     // Reports a request's progress. A finished result is sent once, then deleted after the client acks it.
-    fn heartbeat(&self, stream: &mut TcpStream, args: &[Param]) -> io::Result<()> {
+    // received: when the heartbeat had been read (for tracing).
+    fn heartbeat(&self, stream: &mut TcpStream, args: &[Param], received: u64) -> io::Result<()> {
         let Some((id, [])) = self.issued_id(args) else { return write_frame(stream, &[STATUS_ERROR]) };
 
         // Build the reply under the lock, then release it before any network I/O.
@@ -218,11 +232,19 @@ impl<S> Runtime<S> {
         if !needs_ack {
             return Ok(());
         }
+        // Only the heartbeat that collects the result is traced.
+        if trace::server_on() {
+            trace::server_event(id, trace::RESULT_HEARTBEAT, received);
+            trace::server_event(id, trace::RESULT_SENT, trace::now_ns());
+        }
 
         let Some(ack) = read_frame(stream)? else { return Ok(()) };
         let acked = matches!(unpack(&ack).as_deref(),
             Some([Param::U8s(name), Param::I32(acked_id)]) if &**name == b"ack" && *acked_id == id);
         if acked {
+            if trace::server_on() {
+                trace::server_event(id, trace::ACK_RECEIVED, trace::now_ns());
+            }
             self.requests.remove(id);
         }
         Ok(())

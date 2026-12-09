@@ -7,6 +7,7 @@ use server::server_main;
 mod functions;
 mod shared_state;
 mod stubs;
+mod trace;
 
 use std::env;
 use std::process;

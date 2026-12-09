@@ -52,7 +52,7 @@ detach_all() {
 
 attach_all() {
 	echo "== pull, build and attach"
-	if ! on_all "cd $REMOTE_DIR && git pull --ff-only && scripts/client.sh prepare"; then
+	if ! on_all "cd $REMOTE_DIR && git pull --ff-only && TRACE=$TRACE scripts/client.sh prepare"; then
 		echo "== not every client is ready" >&2
 		return 1
 	fi
@@ -60,12 +60,13 @@ attach_all() {
 
 fio_all() {
 	echo "== fio on all clients (run $tag)"
-	on_all "RUN_TAG=$tag $REMOTE_DIR/scripts/client.sh fio"
+	on_all "RUN_TAG=$tag TRACE=$TRACE $REMOTE_DIR/scripts/client.sh fio"
 	local fio_status=$?
 
 	echo "== copying results to $local_dir"
 	for ip in "${clients[@]}"; do
-		scp -q -o BatchMode=yes "$SSH_USER@$ip:$REMOTE_DIR/fio_results/${tag}_*.json" "$local_dir/" \
+		# The JSON results, plus fio's per-I/O logs when tracing.
+		scp -q -o BatchMode=yes "$SSH_USER@$ip:$REMOTE_DIR/fio_results/${tag}_*" "$local_dir/" \
 			|| echo "!! no results from $ip" >&2
 	done
 	shopt -s nullglob

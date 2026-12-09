@@ -16,3 +16,10 @@ REPO_URL="${REPO_URL:-https://github.com/judahn02/RCP-DS-Implementation.git}"
 # fio: seconds per job (there are 3 jobs, so a full run takes about 3x this) and queue depth.
 FIO_RUNTIME="${FIO_RUNTIME:-30}"
 FIO_IODEPTH="${FIO_IODEPTH:-16}"
+
+# Request timeline tracing (see testing.md). With TRACE=1, the server and the bridges record a
+# trace file in TRACE_DIR, and fio logs every I/O. TRACE_DIR is in RAM, so trace writes never touch
+# the disk. Copy the trace files here with scripts/collect_traces.sh.
+# Turn it on per command (TRACE=1 scripts/server.sh, TRACE=1 scripts/run_clients.sh attach) or here.
+TRACE="${TRACE:-0}"
+TRACE_DIR="${TRACE_DIR:-/dev/shm}"

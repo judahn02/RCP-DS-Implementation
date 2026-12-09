@@ -5,6 +5,7 @@ use rpc_runtime_server::{RpcServer};
 use crate::functions::{flush, hash_compute, info, matrix_multiply, read, sorted_array, write};
 use crate::shared_state::SharedState;
 use crate::stubs::Param;
+use crate::trace;
 
 // use std::time::Instant;  // for the timing prints below
 
@@ -106,11 +107,20 @@ fn info_stub(state: &mut SharedState, params: &[Param]) -> Option<Box<[Param]>> 
 }
 
 pub fn server_main(args: &[String]) {
-    // Checks and expects: server <port>
-    let Some(port) = args.first().and_then(|p| p.parse::<u16>().ok()) else {
-        eprintln!("usage: rcp_implementation server <port>");
+    // Checks and expects: server <port> [--trace <file>]
+    let usage = || -> ! {
+        eprintln!("usage: rcp_implementation server <port> [--trace <file>]");
         std::process::exit(1);
     };
+    let Ok((args, trace_path)) = trace::take_trace_arg(args) else { usage() };
+    let Some(port) = args.first().and_then(|p| p.parse::<u16>().ok()) else { usage() };
+    if let Some(path) = &trace_path {
+        if let Err(e) = trace::start_server(path) {
+            eprintln!("error: could not start tracing to {path}: {e}");
+            std::process::exit(1);
+        }
+        println!("tracing requests to {path}");
+    }
 
     // Each worker thread gets its own clone of this state (see shared_state.rs).
     let state = match SharedState::new() {
@@ -124,6 +134,8 @@ pub fn server_main(args: &[String]) {
     // the server to update it doesn't lose writes the clients were already told succeeded.
     let shutdown_state = state.clone();
     let handler = ctrlc::set_handler(move || {
+        // Write out the last second of trace records too (if tracing).
+        trace::flush_server();
         match shutdown_state.flush_to_disk() {
             Ok(true) => println!("\nshutting down: saved unflushed data"),
             Ok(false) => println!("\nshutting down: nothing to save"),

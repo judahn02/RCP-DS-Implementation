@@ -8,6 +8,8 @@
 # The RPC server must already be running (scripts/server.sh on the server VM).
 # fio uses the raw block device with no filesystem, so several clients can share one disk.
 # fio results are saved as JSON in fio_results/ in the project folder.
+# With TRACE=1 (see config.sh), the bridge records a request trace in TRACE_DIR, and fio also
+# writes a per-I/O latency log next to its JSON.
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -29,8 +31,12 @@ prepare() {
 	modprobe nbd
 
 	# setsid + nohup keep the bridge running after the ssh session that started it closes.
+	local args=(nbd "$SERVER_IP" "$SERVER_PORT" "$NBD_PORT")
+	if [[ "$TRACE" == 1 ]]; then
+		args+=(--trace "$TRACE_DIR/rcp_bridge_$(hostname)_$(date +%Y%m%d-%H%M%S).bin")
+	fi
 	echo "starting the bridge to $SERVER_IP:$SERVER_PORT (log: $bridge_log)"
-	setsid nohup ./target/release/rcp_implementation nbd "$SERVER_IP" "$SERVER_PORT" "$NBD_PORT" \
+	setsid nohup ./target/release/rcp_implementation "${args[@]}" \
 		> "$bridge_log" 2>&1 < /dev/null &
 	echo $! > "$bridge_pid_file"
 
@@ -61,9 +67,19 @@ run_fio() {
 	local tag="${RUN_TAG:-$(date +%Y%m%d-%H%M%S)}"
 	local out="$project_dir/fio_results/${tag}_$(hostname).json"
 
+	# With tracing, fio also logs every I/O: completion time (Unix ms), latency (ns), read/write,
+	# size and offset, in fio_results/<tag>_<host>_lat.<job>.log. Added to a copy of the job file.
+	local job="$scripts_dir/nbd.fio"
+	if [[ "$TRACE" == 1 ]]; then
+		job="$(mktemp --suffix=.fio)"
+		sed "/^\[global\]/a write_lat_log=$project_dir/fio_results/${tag}_$(hostname)\nlog_avg_msec=0\nlog_offset=1\nlog_unix_epoch=1" \
+			"$scripts_dir/nbd.fio" > "$job"
+	fi
+
 	echo "running fio on $NBD_DEV: 3 jobs x ${FIO_RUNTIME}s, queue depth $FIO_IODEPTH"
 	NBD_DEV="$NBD_DEV" FIO_RUNTIME="$FIO_RUNTIME" FIO_IODEPTH="$FIO_IODEPTH" \
-		fio --output-format=json --output="$out" "$scripts_dir/nbd.fio"
+		fio --output-format=json --output="$out" "$job"
+	[[ "$job" != "$scripts_dir/nbd.fio" ]] && rm -f "$job"
 	echo "fio results: $out"
 	python3 "$scripts_dir/fio_summary.py" "$out"
 }

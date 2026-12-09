@@ -13,14 +13,15 @@
 //
 // Usage on the client machine:
 //   sudo modprobe nbd
-//   rcp_implementation nbd <server host> <server port> [listen port, default 10809]
+//   rcp_implementation nbd <server host> <server port> [listen port, default 10809] [--trace <file>]
 //   sudo nbd-client localhost 10809 /dev/nbd0      (disconnect with: sudo nbd-client -d /dev/nbd0)
 
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 
-use super::rpc_runtime_client::{RpcClient, RpcError};
+use super::rpc_runtime_client::{CallTrace, RpcClient, RpcError};
 use crate::shared_state::MAX_DATA_SIZE;
+use crate::trace::{self, BridgeRecord, now_ns};
 
 // The disk's size, sent to the kernel during the handshake. It can't change while connected.
 // The same as the most data the storage server will hold. A multiple of 512, as disks need.
@@ -78,7 +79,8 @@ const EINVAL: u32 = 22;
 const ENOSPC: u32 = 28;
 
 pub fn nbd_main(args: &[String]) {
-	let (host, port, listen_port) = match args {
+	let Ok((args, trace_path)) = trace::take_trace_arg(args) else { usage() };
+	let (host, port, listen_port) = match args.as_slice() {
 		[host, port, rest @ ..] if rest.len() <= 1 => {
 			let port = port.parse::<u16>().unwrap_or_else(|_| usage());
 			let listen_port = match rest.first() {
@@ -106,6 +108,13 @@ pub fn nbd_main(args: &[String]) {
 			std::process::exit(1);
 		}
 	};
+	if let Some(path) = &trace_path {
+		if let Err(e) = trace::start_bridge(path) {
+			eprintln!("error: could not start tracing to {path}: {e}");
+			std::process::exit(1);
+		}
+		println!("tracing requests to {path}");
+	}
 	println!("NBD bridge: {} MiB disk on {host}:{port}", DISK_SIZE / (1024 * 1024));
 	println!("listening on 127.0.0.1:{listen_port}; connect with: sudo nbd-client localhost {listen_port} /dev/nbd0");
 
@@ -120,11 +129,15 @@ pub fn nbd_main(args: &[String]) {
 			Ok(()) => println!("connection closed"),
 			Err(e) => eprintln!("warning: connection ended: {e}"),
 		}
+		// The disk was disconnected: write out the last trace records (if tracing).
+		trace::flush_bridge();
 	}
 }
 
 fn usage() -> ! {
-	eprintln!("usage: rcp_implementation nbd <server host> <server port> [listen port, default {DEFAULT_LISTEN_PORT}]");
+	eprintln!(
+		"usage: rcp_implementation nbd <server host> <server port> [listen port, default {DEFAULT_LISTEN_PORT}] [--trace <file>]"
+	);
 	std::process::exit(1);
 }
 
@@ -229,6 +242,7 @@ struct Request {
 
 // Handles requests one at a time until the client sends CMD_DISC or closes the connection.
 fn transmission(client: &RpcClient, stream: &mut TcpStream) -> io::Result<()> {
+	let tracing = trace::bridge_on();
 	loop {
 		let mut header = [0u8; 28];
 		match stream.read_exact(&mut header) {
@@ -237,6 +251,9 @@ fn transmission(client: &RpcClient, stream: &mut TcpStream) -> io::Result<()> {
 			Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
 			Err(e) => return Err(e),
 		}
+		// B0: the request's header has been read. Only used when tracing.
+		let received = if tracing { now_ns() } else { 0 };
+		let mut call = CallTrace::default();
 		// Layout: magic u32, command flags u16, command u16, cookie u64, offset u64, length u32.
 		// The command flags (like FUA) are ignored: none are offered in TRANSMISSION_FLAGS.
 		if u32::from_be_bytes(header[0..4].try_into().unwrap()) != REQUEST_MAGIC {
@@ -249,11 +266,21 @@ fn transmission(client: &RpcClient, stream: &mut TcpStream) -> io::Result<()> {
 			length: u32::from_be_bytes(header[24..28].try_into().unwrap()),
 		};
 
-		match request.command {
-			CMD_READ => match nbd_read(client, &request) {
-				Ok(bytes) => simple_reply(stream, request.cookie, 0, &bytes)?,
-				Err(error) => simple_reply(stream, request.cookie, error, &[])?,
-			},
+		// The NBD error sent back, for the commands that are traced.
+		let sent_error = match request.command {
+			CMD_READ => {
+				let error = match nbd_read(client, &request, tracing.then_some(&mut call)) {
+					Ok(bytes) => {
+						simple_reply(stream, request.cookie, 0, &bytes)?;
+						0
+					}
+					Err(error) => {
+						simple_reply(stream, request.cookie, error, &[])?;
+						error
+					}
+				};
+				Some(error)
+			}
 			CMD_WRITE => {
 				// The data follows the header, and must be read even if the write is refused,
 				// or it would be mistaken for the next request.
@@ -262,20 +289,48 @@ fn transmission(client: &RpcClient, stream: &mut TcpStream) -> io::Result<()> {
 				}
 				let mut data = vec![0u8; request.length as usize];
 				stream.read_exact(&mut data)?;
-				let error = nbd_write(client, &request, &data).err().unwrap_or(0);
+				let error = nbd_write(client, &request, &data, tracing.then_some(&mut call)).err().unwrap_or(0);
 				simple_reply(stream, request.cookie, error, &[])?;
+				Some(error)
 			}
 			CMD_FLUSH => {
-				let error = nbd_flush(client).err().unwrap_or(0);
+				let error = nbd_flush(client, tracing.then_some(&mut call)).err().unwrap_or(0);
 				simple_reply(stream, request.cookie, error, &[])?;
+				Some(error)
 			}
 			CMD_DISC => {
 				// No reply. Save what was written before letting go.
-				let _ = nbd_flush(client);
+				let _ = nbd_flush(client, None);
 				return Ok(());
 			}
 			// Trim, write zeroes, etc. aren't offered, so a client shouldn't send them.
-			_ => simple_reply(stream, request.cookie, EINVAL, &[])?,
+			_ => {
+				simple_reply(stream, request.cookie, EINVAL, &[])?;
+				None
+			}
+		};
+
+		if tracing {
+			if let Some(error) = sent_error {
+				trace::bridge_record(BridgeRecord {
+					cookie: request.cookie,
+					offset: request.offset,
+					b: [
+						received,
+						call.request_id_start,
+						call.call_sent,
+						call.heartbeat_sent,
+						call.result_received,
+						call.ack_sent,
+						now_ns(), // B6: the reply has been written to the kernel
+					],
+					req_id: call.req_id,
+					length: request.length,
+					heartbeats: call.heartbeats,
+					error: error as u16,
+					op: request.command as u8,
+				});
+			}
 		}
 	}
 }
@@ -307,10 +362,11 @@ fn rpc_range(request: &Request, past_end: u32) -> Result<(i32, i32), u32> {
 	Ok((request.offset as i32, request.length as i32))
 }
 
-fn nbd_read(client: &RpcClient, request: &Request) -> Result<Box<[u8]>, u32> {
+// trace, if given, gets the RPC call's timestamps.
+fn nbd_read(client: &RpcClient, request: &Request, trace: Option<&mut CallTrace>) -> Result<Box<[u8]>, u32> {
 	let (offset, length) = rpc_range(request, EINVAL)?;
 	let mut bytes: Box<[u8]> = Box::new([]);
-	client.call("read", (offset, length), &mut bytes).map_err(|e| rpc_failed("read", e))?;
+	client.call_traced("read", (offset, length), &mut bytes, trace).map_err(|e| rpc_failed("read", e))?;
 	// The kernel expects exactly length bytes back.
 	if bytes.len() != length as usize {
 		eprintln!("warning: read({offset}, {length}) returned {} bytes", bytes.len());
@@ -319,11 +375,11 @@ fn nbd_read(client: &RpcClient, request: &Request) -> Result<Box<[u8]>, u32> {
 	Ok(bytes)
 }
 
-fn nbd_write(client: &RpcClient, request: &Request, data: &[u8]) -> Result<(), u32> {
+fn nbd_write(client: &RpcClient, request: &Request, data: &[u8], trace: Option<&mut CallTrace>) -> Result<(), u32> {
 	// ENOSPC for a write past the end, as the protocol asks.
 	let (offset, length) = rpc_range(request, ENOSPC)?;
 	let mut written = 0i32;
-	client.call("write", (offset, data), &mut written).map_err(|e| rpc_failed("write", e))?;
+	client.call_traced("write", (offset, data), &mut written, trace).map_err(|e| rpc_failed("write", e))?;
 	if written != length {
 		eprintln!("warning: write({offset}, {length} bytes) wrote {written}");
 		return Err(EIO);
@@ -331,9 +387,9 @@ fn nbd_write(client: &RpcClient, request: &Request, data: &[u8]) -> Result<(), u
 	Ok(())
 }
 
-fn nbd_flush(client: &RpcClient) -> Result<(), u32> {
+fn nbd_flush(client: &RpcClient, trace: Option<&mut CallTrace>) -> Result<(), u32> {
 	let mut status = 0i32;
-	client.call("flush", (), &mut status).map_err(|e| rpc_failed("flush", e))?;
+	client.call_traced("flush", (), &mut status, trace).map_err(|e| rpc_failed("flush", e))?;
 	if status != 0 {
 		eprintln!("warning: flush returned status {status}");
 		return Err(EIO);
