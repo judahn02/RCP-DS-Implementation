@@ -15,9 +15,6 @@
 // This will have dedicated converting and expectation of structure, for now its inspired by
 // pickling and escape keys. 
 
-use std::io::{self, Read, Write};
-use std::net::TcpStream;
-
 const ESC: u8 = b'J';
 
 #[derive(Debug, PartialEq)]
@@ -131,39 +128,13 @@ fn decode_array<const W: usize, T>(data: &[u8], from_bytes: fn([u8; W]) -> T) ->
     Some(chunks.map(|c| from_bytes(c.try_into().unwrap())).collect())
 }
 
-// ---- Sending over TCP ----
-// Every message, both directions: a 4-byte big-endian length, then that many bytes.
+// ---- Reply status ----
 // Reply bodies start with one of these status bytes.
 pub const STATUS_OK: u8 = 0;
 pub const STATUS_ERROR: u8 = 1;
 pub const STATUS_ACCEPTED: u8 = 2;
 pub const STATUS_IN_PROGRESS: u8 = 3;
 pub const STATUS_FAILED: u8 = 4;
-
-// Messages longer than this are rejected, so a bad length can't make the reader allocate huge buffers.
-const MAX_MESSAGE: usize = 64 * 1024 * 1024;
-
-// Reads one length-prefixed message. None means the other side closed before sending one.
-pub fn read_frame(stream: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
-    let mut len = [0u8; 4];
-    match stream.read_exact(&mut len) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
-    }
-    let len = u32::from_be_bytes(len) as usize;
-    if len > MAX_MESSAGE {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "message too large"));
-    }
-    let mut body = vec![0u8; len];
-    stream.read_exact(&mut body)?;
-    Ok(Some(body))
-}
-
-// Writes one length-prefixed message. Length and body go out in one write, so they travel together.
-pub fn write_frame(stream: &mut TcpStream, body: &[u8]) -> io::Result<()> {
-    stream.write_all(&[&(body.len() as u32).to_be_bytes()[..], body].concat())
-}
 
 // ---- Turning Rust values into Params and back (used by the client's call()) ----
 

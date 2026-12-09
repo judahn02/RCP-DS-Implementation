@@ -1,19 +1,18 @@
 use std::io;
-use std::net::{Shutdown, TcpListener, TcpStream};
 use std::thread;
-use std::time::Duration;
 
 use super::requests::{Progress, RequestTable};
 use super::slots::{Handler, SLOT_COUNT, slot};
 
 use crate::stubs::{
-    Param, STATUS_ACCEPTED, STATUS_ERROR, STATUS_FAILED, STATUS_IN_PROGRESS, STATUS_OK, pack, read_frame,
-    unpack, write_frame,
+    Param, STATUS_ACCEPTED, STATUS_ERROR, STATUS_FAILED, STATUS_IN_PROGRESS, STATUS_OK, pack,
+    unpack,
 };
 use crate::trace;
+use crate::transport::{Connection, Listener};
 
 // A client opens a connection, sends one request, and closes it.
-// TCP message framing, both directions: a 4-byte big-endian length, then that many bytes.
+// How messages are framed on the wire is up to the transport (src/transport/).
 // Every reply body is one status byte (see stubs.rs), followed by pack(results) when the status is OK.
 //
 //   pack([U8s("request_id")])
@@ -25,9 +24,6 @@ use crate::trace;
 //       -> OK + results, or FAILED. The client then sends pack([U8s("ack"), I32(id)])
 //          on the same connection and the entry is deleted. Without the ack it is kept,
 //          so a later heartbeat sends it again.
-
-// How long to wait on a silent client before giving up on the connection.
-const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 // Built-in functions get the runtime instead, so they can use its request table.
 type Builtin<S> = fn(&Runtime<S>, &[Param]) -> Option<Box<[Param]>>;
@@ -88,7 +84,9 @@ impl<S: Clone + Send> RpcServer<S> {
     // Registers handler so clients can call it by name.
     pub fn link(&mut self, name: &str, handler: Handler<S>) {
         match slot(name) {
-            Some(0) => eprintln!("warning: link(): '{name}' is built in and can't be replaced, ignoring it"),
+            Some(0) => eprintln!(
+                "warning: link(): '{name}' is built in and can't be replaced, ignoring it"
+            ),
             Some(i) => self.runtime.handlers[i] = Slot::Linked(handler),
             None => eprintln!("warning: link(): no slot for function '{name}', ignoring it"),
         }
@@ -99,7 +97,7 @@ impl<S: Clone + Send> RpcServer<S> {
         // this is a bad solution!! I needed the redundancy for now until the switch to udp
 
         let port = self.runtime.port;
-        let listener = match TcpListener::bind(("0.0.0.0", port)) {
+        let listener = match Listener::bind(port) {
             Ok(listener) => listener,
             Err(e) => {
                 eprintln!("error: could not listen on port {port}: {e}");
@@ -120,14 +118,16 @@ impl<S: Clone + Send> RpcServer<S> {
         thread::scope(|scope| {
             for _ in 0..workers {
                 let mut state = self.state.clone();
-                scope.spawn(move || loop {
-                    match listener.accept() {
-                        Ok((stream, addr)) => {
-                            if let Err(e) = runtime.serve(&mut state, stream) {
-                                eprintln!("warning: connection {addr}: {e}");
+                scope.spawn(move || {
+                    loop {
+                        match listener.accept() {
+                            Ok((conn, addr)) => {
+                                if let Err(e) = runtime.serve(&mut state, conn) {
+                                    eprintln!("warning: connection {addr}: {e}");
+                                }
                             }
+                            Err(e) => eprintln!("warning: accept failed: {e}"),
                         }
-                        Err(e) => eprintln!("warning: accept failed: {e}"),
                     }
                 });
             }
@@ -150,22 +150,26 @@ impl<S> Runtime<S> {
     }
 
     // Reads one request from the connection and answers it.
-    fn serve(&self, state: &mut S, mut stream: TcpStream) -> io::Result<()> {
-        // Send replies right away instead of waiting to batch them (Nagle's algorithm).
-        stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(READ_TIMEOUT))?;
-
+    fn serve(&self, state: &mut S, mut conn: Connection) -> io::Result<()> {
         // Connected and closed without sending a request: nothing to do.
-        let Some(body) = read_frame(&mut stream)? else { return Ok(()) };
+        let Some(body) = conn.recv()? else {
+            return Ok(());
+        };
         // When the whole request (data included) had arrived. Only used when tracing.
-        let received = if trace::server_on() { trace::now_ns() } else { 0 };
+        let received = if trace::server_on() {
+            trace::now_ns()
+        } else {
+            0
+        };
 
         let params = unpack(&body);
         let request = params.as_deref().and_then(|params| match params {
             [Param::U8s(name), args @ ..] => Some((std::str::from_utf8(name).ok()?, args)),
             _ => None,
         });
-        let Some((name, args)) = request else { return write_frame(&mut stream, &[STATUS_ERROR]) };
+        let Some((name, args)) = request else {
+            return conn.send(&[STATUS_ERROR]);
+        };
 
         match name {
             // request_id hands out IDs, so it is the one call that doesn't carry one.
@@ -174,30 +178,46 @@ impl<S> Runtime<S> {
                     Some(results) => Self::ok_reply(&results),
                     None => vec![STATUS_ERROR],
                 };
-                write_frame(&mut stream, &reply)
+                let status = conn.send(&reply);
+                conn.close();
+                status
             }
-            "heartbeat" => self.heartbeat(&mut stream, args, received),
-            _ => self.call(state, &mut stream, name, args, received),
+            // Closed here so every way out of heartbeat() (error, progress, result + ack) closes it.
+            "heartbeat" => {
+                let status = self.heartbeat(&mut conn, args, received);
+                conn.close();
+                status
+            }
+            _ => self.call(state, &mut conn, name, args, received),
         }
     }
 
     // Accepts a function call, then runs it. The result waits in progress for a heartbeat.
     // received: when the call had been read (for tracing).
-    fn call(&self, state: &mut S, stream: &mut TcpStream, name: &str, args: &[Param], received: u64) -> io::Result<()> {
-        let Some((id, args)) = self.issued_id(args) else { return write_frame(stream, &[STATUS_ERROR]) };
+    fn call(
+        &self,
+        state: &mut S,
+        conn: &mut Connection,
+        name: &str,
+        args: &[Param],
+        received: u64,
+    ) -> io::Result<()> {
+        let Some((id, args)) = self.issued_id(args) else {
+            return conn.send(&[STATUS_ERROR]);
+        };
         if slot(name).is_none() {
-            return write_frame(stream, &[STATUS_ERROR]);
+            return conn.send(&[STATUS_ERROR]);
         }
 
         // A repeated ID is not run again.
         if !self.requests.start(id) {
-            return write_frame(stream, &[STATUS_ACCEPTED]);
+            return conn.send(&[STATUS_ACCEPTED]);
         }
 
         // The client may close right after sending, so a failed write is ignored.
         // Close the connection now so the client isn't held open while the function runs.
-        let _ = write_frame(stream, &[STATUS_ACCEPTED]);
-        let _ = stream.shutdown(Shutdown::Both);
+        let _ = conn.send(&[STATUS_ACCEPTED]);
+        conn.close();
 
         if trace::server_on() {
             trace::server_event(id, trace::CALL_RECEIVED, received);
@@ -218,8 +238,10 @@ impl<S> Runtime<S> {
 
     // Reports a request's progress. A finished result is sent once, then deleted after the client acks it.
     // received: when the heartbeat had been read (for tracing).
-    fn heartbeat(&self, stream: &mut TcpStream, args: &[Param], received: u64) -> io::Result<()> {
-        let Some((id, [])) = self.issued_id(args) else { return write_frame(stream, &[STATUS_ERROR]) };
+    fn heartbeat(&self, conn: &mut Connection, args: &[Param], received: u64) -> io::Result<()> {
+        let Some((id, [])) = self.issued_id(args) else {
+            return conn.send(&[STATUS_ERROR]);
+        };
 
         // Build the reply under the lock, then release it before any network I/O.
         let (reply, needs_ack) = self.requests.with_progress(id, |progress| match progress {
@@ -228,7 +250,7 @@ impl<S> Runtime<S> {
             Some(Progress::Done(results)) => (Self::ok_reply(results), true),
             Some(Progress::Failed) => (vec![STATUS_FAILED], true),
         });
-        write_frame(stream, &reply)?;
+        conn.send(&reply)?;
         if !needs_ack {
             return Ok(());
         }
@@ -238,7 +260,9 @@ impl<S> Runtime<S> {
             trace::server_event(id, trace::RESULT_SENT, trace::now_ns());
         }
 
-        let Some(ack) = read_frame(stream)? else { return Ok(()) };
+        let Some(ack) = conn.recv()? else {
+            return Ok(());
+        };
         let acked = matches!(unpack(&ack).as_deref(),
             Some([Param::U8s(name), Param::I32(acked_id)]) if &**name == b"ack" && *acked_id == id);
         if acked {
@@ -252,7 +276,9 @@ impl<S> Runtime<S> {
 
     // Splits off the request ID at the front of args, if it is one request_id handed out.
     fn issued_id<'a>(&self, args: &'a [Param]) -> Option<(i32, &'a [Param])> {
-        let (Param::I32(id), rest) = args.split_first()? else { return None };
+        let (Param::I32(id), rest) = args.split_first()? else {
+            return None;
+        };
         self.requests.is_issued(*id).then_some((*id, rest))
     }
 

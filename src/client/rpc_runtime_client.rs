@@ -1,16 +1,14 @@
 use std::io;
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::stubs::{
-    FromResult, Param, STATUS_ACCEPTED, STATUS_FAILED, STATUS_IN_PROGRESS, STATUS_OK, ToParams, pack,
-    read_frame, unpack, write_frame,
+    FromResult, Param, STATUS_ACCEPTED, STATUS_FAILED, STATUS_IN_PROGRESS, STATUS_OK, ToParams, pack, unpack,
 };
 use crate::trace::now_ns;
+use crate::transport::{self, Connection};
 
-// How long to wait on a silent server before giving up on a connection.
-const READ_TIMEOUT: Duration = Duration::from_secs(10);
 // Heartbeats start fast and slow down while the function is still running.
 const FIRST_HEARTBEAT: Duration = Duration::from_millis(5);
 const MAX_HEARTBEAT: Duration = Duration::from_millis(500);
@@ -69,21 +67,9 @@ impl From<io::Error> for RpcError {
 
 impl RpcClient {
     // function new, when it returns error, does not leave a port open.
-    // Each request opens its own connection, so new only checks that the server is reachable;
-    // the test connection is closed before returning either way.
-    // A name like localhost can have several addresses (IPv6 and IPv4); the first one that answers is kept.
+    // Each request opens its own connection, so new only checks that the server is reachable.
     pub fn new(host: &str, port: u16) -> Result<RpcClient, RpcError> {
-        let mut last_error = io::Error::new(io::ErrorKind::NotFound, "host has no address");
-        for addr in (host, port).to_socket_addrs()? {
-            match TcpStream::connect_timeout(&addr, READ_TIMEOUT) {
-                Ok(test) => {
-                    drop(test);
-                    return Ok(RpcClient { addr });
-                }
-                Err(e) => last_error = e,
-            }
-        }
-        Err(last_error.into())
+        Ok(RpcClient { addr: transport::find_server(host, port)? })
     }
 
     // args is a tuple of the function's arguments; the result is written into out.
@@ -117,12 +103,12 @@ impl RpcClient {
         // send request: [name, id, arguments...]
         let mut request = vec![Param::U8s(name.as_bytes().into()), Param::I32(id)];
         request.extend(args.to_params());
-        let mut stream = self.connect()?;
+        let mut conn = transport::connect(&self.addr)?;
         if let Some(t) = trace.as_deref_mut() {
             t.call_sent = now_ns();
         }
-        write_frame(&mut stream, &pack(&request))?;
-        if Self::read_reply(&mut stream)?.0 != STATUS_ACCEPTED {
+        conn.send(&pack(&request))?;
+        if Self::read_reply(&mut conn)?.0 != STATUS_ACCEPTED {
             return Err(RpcError::Rejected);
         }
 
@@ -133,13 +119,13 @@ impl RpcClient {
         let started = Instant::now();
         let mut wait = FIRST_HEARTBEAT;
         loop {
-            let mut stream = self.connect()?;
+            let mut conn = transport::connect(&self.addr)?;
             if let Some(t) = trace.as_deref_mut() {
                 t.heartbeat_sent = now_ns();
                 t.heartbeats += 1;
             }
-            write_frame(&mut stream, &pack(&heartbeat))?;
-            let (status, results) = Self::read_reply(&mut stream)?;
+            conn.send(&pack(&heartbeat))?;
+            let (status, results) = Self::read_reply(&mut conn)?;
             match status {
                 STATUS_IN_PROGRESS => {}
                 STATUS_OK | STATUS_FAILED => {
@@ -147,7 +133,7 @@ impl RpcClient {
                         t.result_received = now_ns();
                     }
                     // Tell the server it can delete the result.
-                    write_frame(&mut stream, &ack)?;
+                    conn.send(&ack)?;
                     if let Some(t) = trace.as_deref_mut() {
                         t.ack_sent = now_ns();
                     }
@@ -168,22 +154,14 @@ impl RpcClient {
 
     // Sends one message on a fresh connection and returns the reply.
     fn request(&self, params: &[Param]) -> Result<(u8, Box<[Param]>), RpcError> {
-        let mut stream = self.connect()?;
-        write_frame(&mut stream, &pack(params))?;
-        Self::read_reply(&mut stream)
-    }
-
-    fn connect(&self) -> Result<TcpStream, RpcError> {
-        let stream = TcpStream::connect_timeout(&self.addr, READ_TIMEOUT)?;
-        // Send each message right away instead of waiting to batch it (Nagle's algorithm).
-        stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(READ_TIMEOUT))?;
-        Ok(stream)
+        let mut conn = transport::connect(&self.addr)?;
+        conn.send(&pack(params))?;
+        Self::read_reply(&mut conn)
     }
 
     // A reply is a status byte, then the packed results.
-    fn read_reply(stream: &mut TcpStream) -> Result<(u8, Box<[Param]>), RpcError> {
-        let Some(reply) = read_frame(stream)? else {
+    fn read_reply(conn: &mut Connection) -> Result<(u8, Box<[Param]>), RpcError> {
+        let Some(reply) = conn.recv()? else {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "server closed without replying").into());
         };
         let Some((&status, results)) = reply.split_first() else { return Err(RpcError::BadReply) };

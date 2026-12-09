@@ -8,3 +8,7 @@ rust-version = "1.85"  # Debian 13 ships Rust 1.85
 ctrlc = { version = "3.5.4", features = ["termination"] }
 rand = "0.10.3"
 rand_distr = "0.6"
+
+[features]
+# Use the UDP transport instead of TCP (src/transport/). Not written yet.
+udp = []

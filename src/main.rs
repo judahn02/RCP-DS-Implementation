@@ -8,6 +8,7 @@ mod functions;
 mod shared_state;
 mod stubs;
 mod trace;
+mod transport;
 
 use std::env;
 use std::process;
