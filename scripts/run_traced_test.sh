@@ -2,14 +2,15 @@
 # Run from your own machine: one complete traced test with the server and one client, reached
 # through the jump host (JUMP_HOST and SSH_KEY in config.sh).
 #
-#   scripts/run_traced_test.sh [TAG] [norandommap] [tcp|udp]
+#   scripts/run_traced_test.sh [TAG] [norandommap] [tcp|udp|tcp2]
 #   FIO_RUNTIME=120 scripts/run_traced_test.sh long1      seconds per fio job (3 jobs)
 #   FIO_RUNTIME=90 scripts/run_traced_test.sh traced4 norandommap
 #   FIO_RUNTIME=90 scripts/run_traced_test.sh udp1 norandommap udp
+#   FIO_RUNTIME=90 scripts/run_traced_test.sh tcp2-1 tcp2
 #
 # TAG names the run (default: the time). norandommap adds norandommap=1 to the fio jobs, so the
-# I/O sizes stay uniform (see FIO_NORANDOMMAP in config.sh). tcp or udp picks the transport the
-# server and the bridge are built with (default: TRANSPORT in config.sh, tcp). Steps:
+# I/O sizes stay uniform (see FIO_NORANDOMMAP in config.sh). tcp, udp or tcp2 picks the transport
+# the server and the bridge are built with (default: TRANSPORT in config.sh, tcp). Steps:
 #   1. clear old trace files (TRACE_DIR/rcp_*.bin) on the server and the client
 #   2. server: git pull, build, start the server with tracing in the background
 #   3. client: git pull, build, start the bridge with tracing, attach the disk, run fio, detach
@@ -29,14 +30,14 @@ tag=""
 for arg in "$@"; do
 	case "$arg" in
 		norandommap) FIO_NORANDOMMAP=1 ;;
-		tcp | udp) TRANSPORT="$arg" ;;
+		tcp | udp | tcp2) TRANSPORT="$arg" ;;
 		-*)
-			echo "usage: $0 [TAG] [norandommap] [tcp|udp]" >&2
+			echo "usage: $0 [TAG] [norandommap] [tcp|udp|tcp2]" >&2
 			exit 1
 			;;
 		*)
 			if [[ -n "$tag" ]]; then
-				echo "usage: $0 [TAG] [norandommap] [tcp|udp]  (got two tags: '$tag' and '$arg')" >&2
+				echo "usage: $0 [TAG] [norandommap] [tcp|udp|tcp2]  (got two tags: '$tag' and '$arg')" >&2
 				exit 1
 			fi
 			tag="$arg"
@@ -139,7 +140,7 @@ on "$SERVER_IP" "
 		fi
 		if $OTHER_LISTENING 'sport = :$SERVER_PORT' | grep -q .; then
 			echo '!! the server is listening on port $SERVER_PORT, but not over $TRANSPORT: it was built'
-			echo '!! for the other transport. Check that the server VM has the latest scripts.'; exit 1
+			echo '!! for another transport. Check that the server VM has the latest scripts.'; exit 1
 		fi
 		(( i % 20 == 0 )) && echo \"  still waiting for the server (\$((i / 2)) s)\"
 		sleep 0.5

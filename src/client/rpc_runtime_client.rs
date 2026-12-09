@@ -1,6 +1,6 @@
 // The shared part of the client runtime: RpcClient, CallTrace, RpcError. How a call travels
 // is up to the front end the build picked: call_tcp.rs by default, call_udp.rs with the udp feature
-// (see udp_design.md).
+// (udp_design.md), call_tcp2.rs with the tcp2 feature (tcp2_design.md).
 
 use std::io;
 use std::time::Duration;
@@ -8,10 +8,14 @@ use std::time::Duration;
 use crate::stubs::{FromResult, ToParams};
 
 // The front ends.
-#[cfg(not(feature = "udp"))]
+#[cfg(not(any(feature = "udp", feature = "tcp2")))]
 mod call_tcp;
-#[cfg(not(feature = "udp"))]
+#[cfg(not(any(feature = "udp", feature = "tcp2")))]
 use call_tcp::Link;
+#[cfg(feature = "tcp2")]
+mod call_tcp2;
+#[cfg(feature = "tcp2")]
+use call_tcp2::Link;
 #[cfg(feature = "udp")]
 mod call_udp;
 #[cfg(feature = "udp")]

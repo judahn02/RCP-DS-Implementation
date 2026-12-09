@@ -9,19 +9,22 @@ SERVER_PORT="${SERVER_PORT:-8080}"   # the RPC server's port
 NBD_PORT="${NBD_PORT:-10809}"        # the bridge listens on 127.0.0.1:NBD_PORT on each client
 NBD_DEV="${NBD_DEV:-/dev/nbd0}"
 
-# The RPC transport between the bridges and the server: tcp or udp (see udp_design.md). The server
-# and every client must use the same one, since server.sh and client.sh build with it:
-#   TRANSPORT=udp scripts/server.sh                 on the server VM
-#   TRANSPORT=udp scripts/run_clients.sh            from here (or scripts/run_traced_test.sh udp)
+# The RPC transport between the bridges and the server: tcp, udp (udp_design.md) or tcp2
+# (tcp2_design.md: one TCP connection per bridge, kept open). The server and every client must use
+# the same one, since server.sh and client.sh build with it:
+#   TRANSPORT=tcp2 scripts/server.sh                on the server VM
+#   TRANSPORT=tcp2 scripts/run_clients.sh           from here (or scripts/run_traced_test.sh tcp2)
 # With udp the server's workers also use UDP ports SERVER_PORT+1 to SERVER_PORT+32.
 TRANSPORT="${TRANSPORT:-tcp}"
 # Sets CARGO_FEATURES (the cargo build flags), LISTENING (an ss command that lists the server's
-# listening sockets) and OTHER_LISTENING (the same for the other transport) from TRANSPORT. Call it again after changing TRANSPORT.
+# listening sockets) and OTHER_LISTENING (the same for the other protocol, TCP or UDP) from
+# TRANSPORT. Call it again after changing TRANSPORT.
 transport_settings() {
 	case "$TRANSPORT" in
 		tcp) CARGO_FEATURES=(); LISTENING="ss -ltnH"; OTHER_LISTENING="ss -lunH" ;;
 		udp) CARGO_FEATURES=(--features udp); LISTENING="ss -lunH"; OTHER_LISTENING="ss -ltnH" ;;
-		*) echo "TRANSPORT must be tcp or udp, not '$TRANSPORT'" >&2; exit 1 ;;
+		tcp2) CARGO_FEATURES=(--features tcp2); LISTENING="ss -ltnH"; OTHER_LISTENING="ss -lunH" ;;
+		*) echo "TRANSPORT must be tcp, udp or tcp2, not '$TRANSPORT'" >&2; exit 1 ;;
 	esac
 }
 transport_settings

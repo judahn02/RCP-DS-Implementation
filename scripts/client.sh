@@ -10,7 +10,8 @@
 # fio results are saved as JSON in fio_results/ in the project folder.
 # With TRACE=1 (see config.sh), the bridge records a request trace in TRACE_DIR, and fio also
 # writes a per-I/O latency log next to its JSON.
-# TRANSPORT=udp (see config.sh) builds the bridge for the UDP server; it must match the server.
+# TRANSPORT=udp or TRANSPORT=tcp2 (see config.sh) builds the bridge for that transport; it must
+# match the server. A tcp2 bridge facing another kind of server stops with an error at startup.
 set -euo pipefail
 
 cd "$(dirname "$0")"

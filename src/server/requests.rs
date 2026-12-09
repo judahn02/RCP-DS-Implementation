@@ -12,7 +12,7 @@ use crate::stubs::Param;
 // TCP uses InProgress, Done and Failed: the result waits in the table for a heartbeat to collect it.
 // UDP uses Queued, Assigned, InProgress and Sending: the worker sends the result itself, so the
 // table only says where the request is (udp_design.md section 8). Done and Failed are still what
-// run_call() returns.
+// run_call() returns. tcp2 doesn't use the table: nothing asks where a request is (tcp2_design.md).
 pub(super) enum Progress {
     // Waiting in the queue for a free worker.
     #[cfg(feature = "udp")]
@@ -21,6 +21,7 @@ pub(super) enum Progress {
     #[cfg(feature = "udp")]
     Assigned(u16),
     // The call has arrived and is running.
+    #[cfg(not(feature = "tcp2"))]
     InProgress,
     // The function has returned and the worker is sending the result.
     #[cfg(feature = "udp")]
@@ -29,6 +30,7 @@ pub(super) enum Progress {
     Failed,
 }
 
+#[cfg_attr(feature = "tcp2", allow(dead_code))] // tcp2 doesn't use the table
 pub(super) struct RequestTable {
     // The first ID this server start handed out. Random, so after a restart, heartbeats for
     // the old server's IDs are rejected instead of picking up some new request's result.
@@ -63,12 +65,13 @@ impl RequestTable {
     }
 
     // True if id is one new_id() has handed out.
+    #[cfg_attr(feature = "tcp2", allow(dead_code))] // tcp2 doesn't use the table
     pub(super) fn is_issued(&self, id: i32) -> bool {
         id >= self.first && id < self.count.load(Ordering::Relaxed)
     }
 
     // Marks id as in progress. Returns false if id was already started, so it isn't run twice.
-    #[cfg(not(feature = "udp"))]
+    #[cfg(not(any(feature = "udp", feature = "tcp2")))]
     pub(super) fn start(&self, id: i32) -> bool {
         let mut progress = self.progress.lock().unwrap();
         if progress.contains_key(&id) {
@@ -79,19 +82,20 @@ impl RequestTable {
     }
 
     // Records how a started request ended: Done(results) or Failed.
-    #[cfg(not(feature = "udp"))]
+    #[cfg(not(any(feature = "udp", feature = "tcp2")))]
     pub(super) fn finish(&self, id: i32, finished: Progress) {
         self.progress.lock().unwrap().insert(id, finished);
     }
 
     // Lets f look at id's progress (None if unknown or already removed) while the table is locked,
     // and returns what f returns. Keep f short: other threads wait for the lock meanwhile.
+    #[cfg_attr(feature = "tcp2", allow(dead_code))] // tcp2 doesn't use the table
     pub(super) fn with_progress<R>(&self, id: i32, f: impl FnOnce(Option<&Progress>) -> R) -> R {
         f(self.progress.lock().unwrap().get(&id))
     }
 
     // Deletes id's entry, once the client has acknowledged its result.
-    #[cfg(not(feature = "udp"))]
+    #[cfg(not(any(feature = "udp", feature = "tcp2")))]
     pub(super) fn remove(&self, id: i32) {
         self.progress.lock().unwrap().remove(&id);
     }

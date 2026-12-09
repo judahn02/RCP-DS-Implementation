@@ -47,25 +47,35 @@ pub trait Record: Copy + Send + 'static {
 
 // Which transport this build uses, recorded in the file header so trace_report.py knows what
 // the event kinds below mean.
-const TRANSPORT: u8 = if cfg!(feature = "udp") { 1 } else { 0 };
+// 0 = TCP, 1 = UDP, 2 = tcp2.
+const TRANSPORT: u8 = if cfg!(feature = "udp") {
+    1
+} else if cfg!(feature = "tcp2") {
+    2
+} else {
+    0
+};
 
-// Event kinds (S1..S5 in testing.md, plus the ack). Where TCP and UDP differ, both are given.
+// Event kinds (S1..S5 in testing.md, plus the ack). Where the transports differ, each is given.
+// tcp2 is like UDP for S4 and S5, but with one frame instead of pieces (tcp2_design.md section 9).
 pub const CALL_RECEIVED: u8 = 1; // S1: the whole call, data included, has been read
 pub const HANDLER_START: u8 = 2; // S2: just before the handler runs
 pub const HANDLER_DONE: u8 = 3; // S3: the handler returned (taken before the result is stored or sent)
 // S4. TCP: the heartbeat that collects the result has been read.
-//     UDP: the first piece of the reply is about to go out.
+//     UDP: the first piece of the reply is about to go out. tcp2: the result frame is.
 pub const RESULT_START: u8 = 4;
 // S5. TCP: the reply with the result has been written.
 //     UDP: the last piece of the reply has gone out (the first time; resends don't count).
+//     tcp2: the result frame has been written.
 pub const RESULT_SENT: u8 = 5;
-// TCP: the client's ack has been read. UDP: the reply's last piece has been acked.
+// TCP: the client's ack has been read. UDP: the reply's last piece has been acked. tcp2: no ack.
+#[cfg_attr(feature = "tcp2", allow(dead_code))]
 pub const ACK_RECEIVED: u8 = 6;
 // UDP only: the main thread queued the request (its REQUEST_ID had arrived).
 #[cfg_attr(not(feature = "udp"), allow(dead_code))]
 pub const QUEUED: u8 = 7;
-// UDP only: a worker took the request off the queue and is about to send READY.
-#[cfg_attr(not(feature = "udp"), allow(dead_code))]
+// UDP and tcp2: a worker took the request off the queue (UDP: and is about to send READY).
+#[cfg_attr(not(any(feature = "udp", feature = "tcp2")), allow(dead_code))]
 pub const ASSIGNED: u8 = 8;
 
 #[derive(Clone, Copy)]

@@ -10,14 +10,12 @@
 //           -> table Sending -> sends the reply in pieces (udp::send_message) -> removes the entry
 //   main:   HEARTBEAT -> STATUS from the table, at any point
 
-use std::collections::VecDeque;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use super::{Progress, RpcServer, Runtime, slot};
+use super::{Progress, Queue, RpcServer, Runtime, slot};
 use crate::stubs::{
     Param, STATUS_ERROR, STATUS_FAILED, STATUS_IN_PROGRESS, STATUS_QUEUED, STATUS_READY, unpack,
 };
@@ -35,30 +33,6 @@ struct Job {
     client: u32,
     counter: u32,
     from: SocketAddr,
-}
-
-// Jobs waiting for a free worker, oldest first. Idle workers sleep on the condvar.
-struct Queue {
-    jobs: Mutex<VecDeque<Job>>,
-    ready: Condvar,
-}
-
-impl Queue {
-    fn push(&self, job: Job) {
-        self.jobs.lock().unwrap().push_back(job);
-        self.ready.notify_one();
-    }
-
-    // Waits until there is a job, and takes it.
-    fn pop(&self) -> Job {
-        let mut jobs = self.jobs.lock().unwrap();
-        loop {
-            if let Some(job) = jobs.pop_front() {
-                return job;
-            }
-            jobs = self.ready.wait(jobs).unwrap();
-        }
-    }
 }
 
 // Binds the main socket and the workers' sockets, then runs until the process is stopped.
@@ -85,10 +59,7 @@ pub(super) fn serve<S: Clone + Send>(server: &RpcServer<S>) {
     // A scope lets the threads borrow the runtime and the queue without copying them.
     // Each worker owns a clone of the state and its socket; the main loop runs on this thread.
     let runtime = &server.runtime;
-    let queue = Queue {
-        jobs: Mutex::new(VecDeque::new()),
-        ready: Condvar::new(),
-    };
+    let queue = Queue::new();
     let queue = &queue;
     thread::scope(|scope| {
         for socket in sockets {
@@ -101,7 +72,7 @@ pub(super) fn serve<S: Clone + Send>(server: &RpcServer<S>) {
 
 impl<S> Runtime<S> {
     // The main thread: REQUEST_ID and HEARTBEAT only. Never runs a function.
-    fn main_loop(&self, socket: &UdpSocket, queue: &Queue) -> ! {
+    fn main_loop(&self, socket: &UdpSocket, queue: &Queue<Job>) -> ! {
         let mut buf = vec![0u8; udp::MAX_DATAGRAM + 1];
         loop {
             let (from, header, packet) =
@@ -156,7 +127,7 @@ impl<S> Runtime<S> {
     }
 
     // A worker: takes jobs from the queue one at a time, forever.
-    fn worker(&self, state: &mut S, socket: &UdpSocket, queue: &Queue) -> ! {
+    fn worker(&self, state: &mut S, socket: &UdpSocket, queue: &Queue<Job>) -> ! {
         let port = socket.local_addr().map_or(0, |addr| addr.port());
         loop {
             let job = queue.pop();

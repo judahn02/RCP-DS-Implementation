@@ -29,10 +29,12 @@ Metrics, in ns from the trace (printed in microseconds):
 Metrics 1 and 4 use both VMs' clocks; the rest use one clock each.
 Side metric: fio latency - (B5 - B1) summed over the bridge requests that made up the fio I/O.
 
-The trace files record which transport the build used (TCP or UDP). Under UDP the report also
-prints, per operation, two parts of metric 1: queue wait (QUEUED -> ASSIGNED, server clock: a
-request waiting for a free worker) and send call (B2 -> S1: the call's pieces in flight, both
-clocks). See udp_design.md section 10 for what each B and S point means under UDP.
+The trace files record which transport the build used (TCP, UDP or TCP2). Under UDP and TCP2 the
+report also prints two parts of metric 1 per operation: queue wait (server clock: a request waiting
+for a free worker) and send call (the call on its way to the server). Under UDP these are
+QUEUED -> ASSIGNED and B2 -> S1 (both clocks); under TCP2, S1 -> ASSIGNED and B1 -> B2 (bridge
+clock: writing the call frame). What each B and S point means: udp_design.md section 10,
+tcp2_design.md section 9. Under TCP2 there is no ack, so metric 5 is always 0.
 """
 import argparse
 import csv
@@ -58,13 +60,13 @@ DTYPES = {SERVER_KIND: SERVER_DTYPE, BRIDGE_KIND: BRIDGE_DTYPE}
 
 # Server event kinds (src/trace.rs). QUEUED and ASSIGNED are UDP only.
 S1, S2, S3, S4, S5, ACK, QUEUED, ASSIGNED = 1, 2, 3, 4, 5, 6, 7, 8
-TRANSPORTS = {0: "TCP", 1: "UDP"}
+TRANSPORTS = {0: "TCP", 1: "UDP", 2: "TCP2"}
 OPS = {0: "read", 1: "write", 3: "flush"}
 METRICS_TCP = ["1 request", "2 handler", "3 idle", "4 return", "5 ack"]
-# Under UDP metric 3 isn't waiting for a heartbeat: it's the worker packing the reply before its first
-# piece goes out (under TCP the same packing falls inside metric 4).
+# Under UDP and TCP2 metric 3 isn't waiting for a heartbeat: it's the worker packing the reply before
+# it starts going out (under TCP the same packing falls inside metric 4).
 METRICS_UDP = ["1 request", "2 handler", "3 pack reply", "4 return", "5 ack"]
-METRICS = METRICS_TCP  # main() switches it to METRICS_UDP for UDP traces
+METRICS = METRICS_TCP  # main() switches it to METRICS_UDP for UDP and TCP2 traces
 
 
 def read_trace(path):
@@ -209,7 +211,7 @@ def stats_line(name, values_ns):
 def join(bridge, client, server):
     """One row per traced bridge request that has all of S1..S5. Returns a dict of int64 arrays.
     client[i] numbers the bridge trace file (so the client VM) that bridge[i] came from.
-    "queued" and "assigned" are the UDP events, 0 where there are none."""
+    "queued" and "assigned" are the UDP and TCP2 events, 0 where there are none."""
     times = {}
     for kind in (S1, S2, S3, S4, S5, ACK, QUEUED, ASSIGNED):
         events = server[server["kind"] == kind]
@@ -418,8 +420,9 @@ def main():
         sys.exit("these traces come from both a TCP and a UDP build: report on one run at a time")
     transport = transports.pop()
     udp = transport == "UDP"
+    tcp2 = transport == "TCP2"
     global METRICS
-    METRICS = METRICS_UDP if udp else METRICS_TCP
+    METRICS = METRICS_TCP if transport == "TCP" else METRICS_UDP
     # One client per folder (collect_traces.sh makes one per VM, named by its IP).
     client_dirs = list(dict.fromkeys(bridge_dirs))
     clients = [d.name for d in client_dirs]
@@ -460,6 +463,10 @@ def main():
             queued = mask & (t["queued"] > 0) & (t["assigned"] > 0)
             print(stats_line("queue wait", (t["assigned"] - t["queued"])[queued]))
             print(stats_line("send call", (t["S1"] - t["B2"])[mask]))
+        elif tcp2:
+            queued = mask & (t["assigned"] > 0)
+            print(stats_line("queue wait", (t["assigned"] - t["S1"])[queued]))
+            print(stats_line("send call", (t["B2"] - t["B1"])[mask]))
         print(stats_line("before B1", (t["B1"] - t["B0"])[mask]))
         print(stats_line("after B5", (t["B6"] - t["B5"])[mask]))
 
@@ -512,12 +519,17 @@ def main():
     #   TCP: writes and flushes, whose final heartbeat (B3 -> S4) and reply (S5 -> B4) are small.
     #   UDP: every request: REQUEST_ID (B1 -> QUEUED) and READY (ASSIGNED -> B2). A lost packet
     #        or a request that waited in the queue only moves a few of them; the median holds.
+    #   TCP2: flushes, whose call frame (B1 -> S1) and result frame (S4 -> B4) are both tiny.
     print("\nclock check")
     for n in range(len(clients)):
         if udp:
             small = (t["client"] == n) & (t["queued"] > 0) & (t["assigned"] > 0)
             out = (t["queued"] - t["B1"])[small]
             back = (t["B2"] - t["assigned"])[small]
+        elif tcp2:
+            small = (t["client"] == n) & (t["op"] == 3)
+            out = (t["S1"] - t["B1"])[small]
+            back = (t["B4"] - t["S4"])[small]
         else:
             small = (t["op"] != 0) & (t["client"] == n)
             out = (t["S4"] - t["B3"])[small]
@@ -555,7 +567,7 @@ def main():
     if args.csv:
         path = out_dir / "trace_joined.csv"
         cols = ["req_id", "client", "job", "op", "offset", "length", "heartbeats", "error"] + [f"B{i}" for i in range(7)] \
-            + [f"S{k}" for k in (S1, S2, S3, S4, S5)] + (["queued", "assigned"] if udp else []) \
+            + [f"S{k}" for k in (S1, S2, S3, S4, S5)] + (["queued", "assigned"] if udp else ["assigned"] if tcp2 else []) \
             + METRICS + ["total"]
         with open(path, "w", newline="") as f:
             w = csv.writer(f)

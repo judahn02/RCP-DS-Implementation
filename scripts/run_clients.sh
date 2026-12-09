@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Run from your own machine to test every client VM at once (CLIENT_IPS in config.sh).
 # Start the server first: ssh root@<server> and run scripts/server.sh there.
-# For UDP, use TRANSPORT=udp for both: TRANSPORT=udp scripts/server.sh there, and
-# TRANSPORT=udp scripts/run_clients.sh here (the bridges must be built the same way).
+# For UDP or tcp2, set TRANSPORT for both: e.g. TRANSPORT=tcp2 scripts/server.sh there, and
+# TRANSPORT=tcp2 scripts/run_clients.sh here (the bridges must be built the same way).
 #
 #   scripts/run_clients.sh          attach, run fio, then detach (also on Ctrl-C or failure)
 #   scripts/run_clients.sh attach   git pull, build, restart the bridge and (re)attach /dev/nbd0

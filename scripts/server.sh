@@ -2,7 +2,7 @@
 # Run on the server VM: pull the latest code, build it, and start the RPC server in the foreground.
 # Stop it with Ctrl-C. Its data.txt / metadata.txt are kept in the project folder.
 # With TRACE=1 (see config.sh), it also records a request trace in TRACE_DIR.
-# TRANSPORT=udp (see config.sh) builds and runs the UDP server instead of the TCP one.
+# TRANSPORT=udp or TRANSPORT=tcp2 (see config.sh) builds and runs that server instead of the TCP one.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."

@@ -35,6 +35,8 @@ cargo run --release --features udp -- client localhost 8080 size=16
 
 The UDP server also uses UDP ports 8081–8112 for its workers (the port given + 1 to + 32). `RCP_UDP_DROP=0.05` in front of either command makes it drop 5% of the UDP packets it sends, to test recovery from loss. On the VMs, `TRANSPORT=udp` picks it for the scripts (`scripts/config.sh`).
 
+A third transport, `tcp2` (one TCP connection per bridge that stays open, with the result sent as soon as it's ready), is described in [tcp2_design.md](tcp2_design.md). Build it with `--features tcp2`, the same way on both sides; on the VMs, `TRANSPORT=tcp2`.
+
 ### Batch of clients
 
 To run a batch of clients at the same time (change the `10` if you don't want to use 10):

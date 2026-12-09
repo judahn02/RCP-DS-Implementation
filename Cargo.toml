@@ -12,3 +12,6 @@ rand_distr = "0.6"
 [features]
 # Use the UDP transport instead of TCP (src/transport/udp.rs, udp_design.md).
 udp = []
+# Use the tcp2 transport: one TCP connection per bridge, kept open (src/transport/tcp2.rs,
+# tcp2_design.md). Not together with udp.
+tcp2 = []

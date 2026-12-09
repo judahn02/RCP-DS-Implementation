@@ -132,8 +132,10 @@ fn decode_array<const W: usize, T>(data: &[u8], from_bytes: fn([u8; W]) -> T) ->
 // Reply bodies start with one of these status bytes.
 pub const STATUS_OK: u8 = 0;
 pub const STATUS_ERROR: u8 = 1;
-#[cfg_attr(feature = "udp", allow(dead_code))] // TCP only: under UDP the last call ack means accepted
+// TCP only: under UDP the last call ack means accepted, and tcp2 sends no separate acceptance.
+#[cfg_attr(any(feature = "udp", feature = "tcp2"), allow(dead_code))]
 pub const STATUS_ACCEPTED: u8 = 2;
+#[cfg_attr(feature = "tcp2", allow(dead_code))] // tcp2 has no heartbeats to answer
 pub const STATUS_IN_PROGRESS: u8 = 3;
 pub const STATUS_FAILED: u8 = 4;
 // UDP heartbeat answers (udp_design.md section 3).

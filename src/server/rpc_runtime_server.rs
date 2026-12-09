@@ -1,6 +1,7 @@
 // The shared core of the server runtime: the function slots, the request table, and running a
 // call. How requests arrive and replies leave is up to the front end the build picked (initiate()):
-// serve_tcp.rs by default, serve_udp.rs with the udp feature (see udp_design.md).
+// serve_tcp.rs by default, serve_udp.rs with the udp feature (udp_design.md), serve_tcp2.rs with
+// the tcp2 feature (tcp2_design.md).
 
 use super::requests::{Progress, RequestTable};
 use super::slots::{Handler, SLOT_COUNT, slot};
@@ -8,11 +9,52 @@ use super::slots::{Handler, SLOT_COUNT, slot};
 use crate::stubs::{Param, STATUS_OK, pack};
 use crate::trace;
 
+#[cfg(any(feature = "udp", feature = "tcp2"))]
+use std::collections::VecDeque;
+#[cfg(any(feature = "udp", feature = "tcp2"))]
+use std::sync::{Condvar, Mutex};
+
 // The front ends.
-#[cfg(not(feature = "udp"))]
+#[cfg(not(any(feature = "udp", feature = "tcp2")))]
 mod serve_tcp;
+#[cfg(feature = "tcp2")]
+mod serve_tcp2;
 #[cfg(feature = "udp")]
 mod serve_udp;
+
+// Jobs waiting for a free worker, oldest first. Idle workers sleep on the condvar.
+// Used by the UDP and tcp2 front ends, each with its own kind of job.
+#[cfg(any(feature = "udp", feature = "tcp2"))]
+struct Queue<J> {
+    jobs: Mutex<VecDeque<J>>,
+    ready: Condvar,
+}
+
+#[cfg(any(feature = "udp", feature = "tcp2"))]
+impl<J> Queue<J> {
+    fn new() -> Queue<J> {
+        Queue {
+            jobs: Mutex::new(VecDeque::new()),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn push(&self, job: J) {
+        self.jobs.lock().unwrap().push_back(job);
+        self.ready.notify_one();
+    }
+
+    // Waits until there is a job, and takes it.
+    fn pop(&self) -> J {
+        let mut jobs = self.jobs.lock().unwrap();
+        loop {
+            if let Some(job) = jobs.pop_front() {
+                return job;
+            }
+            jobs = self.ready.wait(jobs).unwrap();
+        }
+    }
+}
 
 // Built-in functions get the runtime instead, so they can use its request table.
 type Builtin<S> = fn(&Runtime<S>, &[Param]) -> Option<Box<[Param]>>;
@@ -83,10 +125,12 @@ impl<S: Clone + Send> RpcServer<S> {
 
     // Starts serving requests on the transport picked at build time. Runs until the process is stopped.
     pub fn initiate(&self) {
-        #[cfg(not(feature = "udp"))]
+        #[cfg(not(any(feature = "udp", feature = "tcp2")))]
         serve_tcp::serve(self);
         #[cfg(feature = "udp")]
         serve_udp::serve(self);
+        #[cfg(feature = "tcp2")]
+        serve_tcp2::serve(self);
     }
 }
 
@@ -131,6 +175,7 @@ impl<S> Runtime<S> {
     }
 
     // Splits off the request ID at the front of args, if it is one request_id handed out.
+    #[cfg_attr(feature = "tcp2", allow(dead_code))] // tcp2 calls carry no issued ID
     fn issued_id<'a>(&self, args: &'a [Param]) -> Option<(i32, &'a [Param])> {
         let (Param::I32(id), rest) = args.split_first()? else {
             return None;
