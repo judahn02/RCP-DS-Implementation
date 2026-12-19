@@ -10,9 +10,9 @@
 # fio results are saved as JSON in fio_results/ in the project folder.
 # With TRACE=1 (see config.sh), the bridge records a request trace in TRACE_DIR, and fio also
 # writes a per-I/O latency log next to its JSON.
-# TRANSPORT=udp or TRANSPORT=tcp2 (see config.sh) builds the bridge for that transport; it must
-# match the server. A tcp2 bridge facing another kind of server stops with an error at startup.
-# ENCODING (see config.sh) must match the server too.
+# Building (the default and prepare) needs TRANSPORT and ENCODING (see config.sh), the same as the
+# server's: e.g. TRANSPORT=tcp2 ENCODING=length scripts/client.sh. A tcp2 bridge facing another kind
+# of server stops with an error at startup.
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -29,6 +29,7 @@ bridge_running() {
 }
 
 prepare() {
+	transport_settings
 	cleanup
 	echo "building the bridge with TRANSPORT=$TRANSPORT ENCODING=$ENCODING"
 	cargo build --release "${CARGO_FEATURES[@]}"
@@ -92,7 +93,7 @@ run_fio() {
 
 	local note=""
 	[[ "$FIO_NORANDOMMAP" == 1 ]] && note=", norandommap"
-	echo "running fio on $NBD_DEV: 3 jobs x ${FIO_RUNTIME}s, queue depth $FIO_IODEPTH$note"
+	echo "running fio on $NBD_DEV: 4 jobs x ${FIO_RUNTIME}s, queue depth $FIO_IODEPTH$note"
 	NBD_DEV="$NBD_DEV" FIO_RUNTIME="$FIO_RUNTIME" FIO_IODEPTH="$FIO_IODEPTH" \
 		fio --output-format=json --output="$out" "$job"
 	[[ "$job" != "$scripts_dir/nbd.fio" ]] && rm -f "$job"

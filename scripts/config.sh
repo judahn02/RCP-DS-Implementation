@@ -9,47 +9,70 @@ SERVER_PORT="${SERVER_PORT:-8080}"   # the RPC server's port
 NBD_PORT="${NBD_PORT:-10809}"        # the bridge listens on 127.0.0.1:NBD_PORT on each client
 NBD_DEV="${NBD_DEV:-/dev/nbd0}"
 
-# The RPC transport between the bridges and the server: tcp, udp (udp_design.md) or tcp2
-# (tcp2_design.md: one TCP connection per bridge, kept open). The server and every client must use
-# the same one, since server.sh and client.sh build with it:
-#   TRANSPORT=tcp2 scripts/server.sh                on the server VM
-#   TRANSPORT=tcp2 scripts/run_clients.sh           from here (or scripts/run_traced_test.sh tcp2)
-# With udp the server's workers also use UDP ports SERVER_PORT+1 to SERVER_PORT+32.
-TRANSPORT="${TRANSPORT:-tcp}"
-# The wire format the parameters are packed in (src/stubs.rs): length (each value a type byte and a
-# 4-byte length, then its data) or escape (the first format, with J as an escape byte). Like
-# TRANSPORT, the server and every client must use the same one:
-#   ENCODING=escape TRANSPORT=tcp2 scripts/server.sh, and the same on run_clients.sh
-#   (or scripts/run_traced_test.sh tcp2 escape)
-ENCODING="${ENCODING:-length}"
-# Sets CARGO_FEATURES (the cargo build flags), LISTENING (an ss command that lists the server's
-# listening sockets) and OTHER_LISTENING (the same for the other protocol, TCP or UDP) from
-# TRANSPORT and ENCODING. Call it again after changing either.
+# What to build: there are no defaults, so every run says which it uses. The server and every
+# client must be built the same way, since server.sh and client.sh build with these:
+#   TRANSPORT  tcp, udp (udp_design.md) or tcp2 (tcp2_design.md: one TCP connection per bridge,
+#              kept open). With udp the server's workers also use UDP ports SERVER_PORT+1 to +32.
+#   ENCODING   length (each value a type byte and a 4-byte length, then its data) or escape (the
+#              first format, with J as an escape byte); see src/stubs.rs.
+#   STORAGE    the server only: memory (the first version: data.txt is kept in memory and each
+#              flush rewrites the whole file) or file (reads and writes go straight to data.txt,
+#              and a flush syncs only what changed); see src/shared_state.rs. The bridges don't
+#              use it, so the clients don't need it.
+# For example:
+#   TRANSPORT=tcp2 ENCODING=length STORAGE=file scripts/server.sh   on the server VM
+#   TRANSPORT=tcp2 ENCODING=length scripts/run_clients.sh          from here
+#   scripts/run_traced_test.sh TAG tcp2 length file                from here (takes them as arguments)
+TRANSPORT="${TRANSPORT:-}"
+ENCODING="${ENCODING:-}"
+STORAGE="${STORAGE:-}"
+# Checks TRANSPORT and ENCODING, then sets CARGO_FEATURES (the cargo build flags), LISTENING (an ss
+# command that lists the server's listening sockets) and OTHER_LISTENING (the same for the other
+# protocol, TCP or UDP). The scripts that build call it; exits with a message if either is missing.
 transport_settings() {
 	local features=()
 	case "$TRANSPORT" in
 		tcp) LISTENING="ss -ltnH"; OTHER_LISTENING="ss -lunH" ;;
 		udp) features+=(udp); LISTENING="ss -lunH"; OTHER_LISTENING="ss -ltnH" ;;
 		tcp2) features+=(tcp2); LISTENING="ss -ltnH"; OTHER_LISTENING="ss -lunH" ;;
+		"") echo "set TRANSPORT to tcp, udp or tcp2 (e.g. TRANSPORT=tcp2 ENCODING=length $0)" >&2; exit 1 ;;
 		*) echo "TRANSPORT must be tcp, udp or tcp2, not '$TRANSPORT'" >&2; exit 1 ;;
 	esac
 	case "$ENCODING" in
 		length) ;;
 		escape) features+=(escape) ;;
+		"") echo "set ENCODING to length or escape (e.g. TRANSPORT=$TRANSPORT ENCODING=length $0)" >&2; exit 1 ;;
 		*) echo "ENCODING must be length or escape, not '$ENCODING'" >&2; exit 1 ;;
 	esac
+	FEATURE_LIST=("${features[@]}")
+	set_cargo_features
+}
+
+# For the server's build, after transport_settings: checks STORAGE and adds its feature to
+# CARGO_FEATURES. Exits with a message if it's missing.
+storage_settings() {
+	case "$STORAGE" in
+		file) ;;
+		memory) FEATURE_LIST+=(memory) ;;
+		"") echo "set STORAGE to memory or file (e.g. TRANSPORT=$TRANSPORT ENCODING=$ENCODING STORAGE=file $0)" >&2; exit 1 ;;
+		*) echo "STORAGE must be memory or file, not '$STORAGE'" >&2; exit 1 ;;
+	esac
+	set_cargo_features
+}
+
+# Sets CARGO_FEATURES (the cargo build flags) from FEATURE_LIST.
+set_cargo_features() {
 	CARGO_FEATURES=()
-	if ((${#features[@]})); then
-		CARGO_FEATURES=(--features "$(IFS=,; echo "${features[*]}")")
+	if ((${#FEATURE_LIST[@]})); then
+		CARGO_FEATURES=(--features "$(IFS=,; echo "${FEATURE_LIST[*]}")")
 	fi
 }
-transport_settings
 
 # Where the project lives on each VM, and where vm_setup.sh clones it from.
 REMOTE_DIR="${REMOTE_DIR:-/root/RCP-DS-Implementation}"
 REPO_URL="${REPO_URL:-https://github.com/judahn02/RCP-DS-Implementation.git}"
 
-# fio: seconds per job (there are 3 jobs, so a full run takes about 3x this) and queue depth.
+# fio: seconds per job (there are 4 jobs, so a full run takes about 4x this) and queue depth.
 FIO_RUNTIME="${FIO_RUNTIME:-30}"
 FIO_IODEPTH="${FIO_IODEPTH:-16}"
 # FIO_NORANDOMMAP=1 adds norandommap=1 to the fio jobs. By default fio's random map makes each pass

@@ -5,143 +5,131 @@
 //   - a plain field (i32, Vec, String, ...) is copied, so each thread has its own;
 //   - a field behind an Arc is shared: every clone points at the same data.
 // Anything all threads must agree on, like the file lock table, goes behind an Arc.
+//
+// Two versions of how data.txt is stored, picked at build time like the wire format (stubs.rs):
+//   file (default): data.txt is opened once, and every read and write goes straight to the file.
+//                   A flush syncs only the pages that changed (src/shared_state/file.rs).
+//   memory (--features memory): the first version. data.txt is loaded into memory at startup,
+//                   and a flush rewrites the whole file from that copy (src/shared_state/memory.rs).
+// Both have the same functions and behave the same, apart from speed and memory use. Only the
+// server uses SharedState, so the bridges don't need to be built the same way.
+// Both are compiled for the tests, which run against each.
 
-use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+#[cfg(any(not(feature = "memory"), test))]
+mod file;
+#[cfg(any(feature = "memory", test))]
+mod memory;
+#[cfg(not(feature = "memory"))]
+pub use file::SharedState;
+#[cfg(feature = "memory")]
+pub use memory::SharedState;
 
-// The files loaded at startup. Relative paths, so they are found in (or created in)
+// Which version this build uses, for the trace file header: 1 = memory, 2 = file.
+pub const STORAGE: u8 = if cfg!(feature = "memory") { 1 } else { 2 };
+
+// The server's files. Relative paths, so they are found in (or created in)
 // the directory the server is started from.
 pub const METADATA_PATH: &str = "metadata.txt";
 pub const DATA_PATH: &str = "data.txt";
 
-// The in-memory data may not grow past this, so one bad write offset can't make the server
-// allocate gigabytes. It is also the NBD disk's size (nbd_bridge.rs). 256 MiB: big enough that
-// fio's random I/Os rarely collide, and well below i32::MAX, since offsets travel as i32.
+// The data may not grow past this, so one bad write offset can't make the server use gigabytes.
+// It is also the NBD disk's size (nbd_bridge.rs). 256 MiB: big enough that fio's random I/Os
+// rarely collide, and well below i32::MAX, since offsets travel as i32.
 // It can be bigger than one message (stubs.rs MAX_MESSAGE): no single read or write moves it all.
 pub const MAX_DATA_SIZE: usize = 256 * 1024 * 1024;
 
-// TODO: remove this allow once something uses the lock table and metadata.
-#[allow(dead_code)]
-#[derive(Clone)]
-pub struct SharedState {
-    // Shared by every thread: file name -> that file's lock.
-    // RwLock allows many readers at once, or one writer alone.
-    // The outer Mutex is only held while looking up or adding an entry.
-    file_locks: Arc<Mutex<HashMap<String, Arc<RwLock<()>>>>>,
-    // The contents of metadata.txt and data.txt, loaded once by new() and shared by every thread.
-    // Each has its own RwLock: take .read() to look, .write() to change.
-    // Changes stay in memory until flush_to_disk() writes them back to the file.
-    metadata: Arc<RwLock<Vec<u8>>>,
-    data: Arc<RwLock<Vec<u8>>>,
-    // True when data has changed since it was loaded or last flushed, so a flush with
-    // nothing new can skip the disk. Atomic, so threads can set it without another lock.
-    dirty: Arc<AtomicBool>,
-    // TODO: add any per-thread fields.
-}
+#[cfg(test)]
+mod tests {
+    use super::{DATA_PATH, MAX_DATA_SIZE, METADATA_PATH};
+    use std::fs;
 
-// TODO: remove this allow once the file stubs use the lock table.
-#[allow(dead_code)]
-impl SharedState {
-    // Loads metadata.txt and data.txt, creating either one (empty) if it doesn't exist.
-    // Fails if a file exists but can't be read, or is missing and can't be created.
-    pub fn new() -> io::Result<SharedState> {
-        Ok(SharedState {
-            file_locks: Arc::new(Mutex::new(HashMap::new())),
-            metadata: Arc::new(RwLock::new(load_or_create(METADATA_PATH)?)),
-            data: Arc::new(RwLock::new(load_or_create(DATA_PATH)?)),
-            dirty: Arc::new(AtomicBool::new(false)),
-        })
-    }
+    // A fresh, empty folder for one test's files, removed again when the test ends.
+    struct TempDir(std::path::PathBuf);
 
-    // ---- The in-memory copy of data.txt ----
-    // These only touch memory. Nothing reaches the disk until flush_to_disk().
-
-    // Copies out length bytes starting at offset. Bytes past the end of the data come back as
-    // zeros, like blocks of a disk that were never written. None if the range runs past
-    // MAX_DATA_SIZE, the largest the data can be.
-    pub fn read_data(&self, offset: usize, length: usize) -> Option<Box<[u8]>> {
-        let end = offset.checked_add(length).filter(|&end| end <= MAX_DATA_SIZE)?;
-        let mut out = vec![0u8; length];
-        let data = self.data.read().unwrap(); // shared lock: other readers may read at the same time
-        // The part that exists is copied; the rest stays zero.
-        let stored_end = end.min(data.len());
-        if offset < stored_end {
-            out[..stored_end - offset].copy_from_slice(&data[offset..stored_end]);
+    impl TempDir {
+        fn new(name: &str) -> TempDir {
+            let dir = std::env::temp_dir().join(format!("rcp_shared_state_{name}_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
         }
-        Some(out.into())
     }
 
-    // Puts bytes at offset, overwriting what's there and growing the data if it runs past the end.
-    // Writing past the end fills the gap with zero bytes. Returns how many bytes were written.
-    // None if the data would grow past MAX_DATA_SIZE.
-    pub fn write_data(&self, offset: usize, bytes: &[u8]) -> Option<usize> {
-        let end = offset.checked_add(bytes.len()).filter(|&end| end <= MAX_DATA_SIZE)?;
-        let mut data = self.data.write().unwrap(); // exclusive lock: everyone else waits
-        if data.len() < end {
-            data.resize(end, 0);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
         }
-        data[offset..end].copy_from_slice(bytes);
-        self.dirty.store(true, Ordering::Relaxed);
-        Some(bytes.len())
     }
 
-    // How many bytes the in-memory data holds right now.
-    pub fn data_size(&self) -> usize {
-        self.data.read().unwrap().len()
+    // The same tests for each version: storage_tests!(name, path::to::SharedState) makes a module
+    // `name` of them. Folder names include the version, since the tests run in parallel.
+    macro_rules! storage_tests {
+        ($version:ident, $State:ty) => {
+            mod $version {
+                use super::*;
+                type State = $State;
+
+                fn temp(test: &str) -> TempDir {
+                    TempDir::new(&format!("{}_{test}", stringify!($version)))
+                }
+
+                #[test]
+                fn creates_missing_files() {
+                    let dir = temp("create");
+                    let state = State::open(&dir.0).unwrap();
+                    assert!(dir.0.join(DATA_PATH).exists());
+                    assert!(dir.0.join(METADATA_PATH).exists());
+                    assert_eq!(state.data_size(), 0);
+                    assert!(!state.needs_flush());
+                }
+
+                #[test]
+                fn write_then_read_back() {
+                    let dir = temp("rw");
+                    let state = State::open(&dir.0).unwrap();
+                    assert_eq!(state.write_data(4096, &[7u8; 100]), Some(100));
+                    assert_eq!(state.data_size(), 4196);
+                    assert!(state.needs_flush());
+                    // The gap before the write, and the part past the end, read back as zeros.
+                    let out = state.read_data(4000, 300).unwrap();
+                    assert!(out[..96].iter().all(|&b| b == 0));
+                    assert!(out[96..196].iter().all(|&b| b == 7));
+                    assert!(out[196..].iter().all(|&b| b == 0));
+                    // Entirely past the end: all zeros.
+                    assert!(state.read_data(1 << 20, 10).unwrap().iter().all(|&b| b == 0));
+                }
+
+                #[test]
+                fn rejects_ranges_past_the_limit() {
+                    let dir = temp("limit");
+                    let state = State::open(&dir.0).unwrap();
+                    assert_eq!(state.read_data(MAX_DATA_SIZE - 1, 2), None);
+                    assert_eq!(state.write_data(MAX_DATA_SIZE - 1, &[1, 2]), None);
+                    assert_eq!(state.write_data(usize::MAX, &[1]), None);
+                    assert_eq!(state.data_size(), 0);
+                }
+
+                #[test]
+                fn flush_clears_dirty_and_keeps_the_data() {
+                    let dir = temp("flush");
+                    {
+                        let state = State::open(&dir.0).unwrap();
+                        assert!(!state.flush_to_disk().unwrap()); // nothing written yet
+                        state.write_data(0, b"hello").unwrap();
+                        assert!(state.flush_to_disk().unwrap());
+                        assert!(!state.needs_flush());
+                        assert!(!state.flush_to_disk().unwrap());
+                    }
+                    // Opening again finds the flushed data.
+                    let state = State::open(&dir.0).unwrap();
+                    assert_eq!(state.data_size(), 5);
+                    assert_eq!(&*state.read_data(0, 5).unwrap(), b"hello");
+                    assert_eq!(fs::read(dir.0.join(DATA_PATH)).unwrap(), b"hello");
+                }
+            }
+        };
     }
 
-    // True if data has changes that flush_to_disk() hasn't saved yet.
-    pub fn needs_flush(&self) -> bool {
-        self.dirty.load(Ordering::Relaxed)
-    }
-
-    // Writes the in-memory data to data.txt, replacing the whole file, and waits until
-    // the disk has it. Returns false if nothing had changed, so nothing was written.
-    pub fn flush_to_disk(&self) -> io::Result<bool> {
-        // A shared lock is enough to read the data, and it stops write_data() from changing it
-        // mid-flush, since writers need the lock alone. So the file always gets one whole snapshot.
-        let data = self.data.read().unwrap();
-        // Clear the flag while holding the lock: no write can slip in between and be lost.
-        if !self.dirty.swap(false, Ordering::Relaxed) {
-            return Ok(false);
-        }
-        let result = write_and_sync(DATA_PATH, &data);
-        if result.is_err() {
-            // The file wasn't updated, so the data is still unsaved.
-            self.dirty.store(true, Ordering::Relaxed);
-        }
-        result.map(|()| true)
-    }
-
-    // Returns the lock for a file, adding one the first time the file is seen.
-    // Use it as: let lock = state.file_lock(name); let _guard = lock.read().unwrap();
-    // (or .write() before changing the file). The file stays locked until _guard goes away.
-    pub fn file_lock(&self, name: &str) -> Arc<RwLock<()>> {
-        let mut table = self.file_locks.lock().unwrap();
-        table.entry(name.to_string()).or_default().clone()
-    }
-}
-
-// Returns the file's bytes. A missing file is created empty, and its contents are then empty too.
-fn load_or_create(path: &str) -> io::Result<Vec<u8>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(bytes),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            fs::write(path, [])?;
-            println!("created empty {path}");
-            Ok(Vec::new())
-        }
-        Err(e) => Err(e),
-    }
-}
-
-// Replaces the file's contents with bytes. sync_all() waits until the operating system has
-// put them on the disk, not just in its own memory, so they survive a power cut.
-fn write_and_sync(path: &str, bytes: &[u8]) -> io::Result<()> {
-    let mut file = File::create(path)?; // creates the file, or empties it if it exists
-    file.write_all(bytes)?;
-    file.sync_all()
+    storage_tests!(file, super::super::file::SharedState);
+    storage_tests!(memory, super::super::memory::SharedState);
 }

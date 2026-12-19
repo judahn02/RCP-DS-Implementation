@@ -1,6 +1,8 @@
 # fio jobs for the NBD disk. scripts/client.sh sets NBD_DEV, FIO_RUNTIME and FIO_IODEPTH.
-# Three simple tests, run one after another (stonewall), over the whole raw device:
+# Four simple tests, run one after another (stonewall), over the whole raw device:
 # random positions, and each I/O's length picked at random between 4 KiB and 1 MiB.
+# The last one also flushes, so it measures what a flush costs (Part 3, task 5).
+# (The trace report draws one panel per job, by name: keep the names when changing the jobs.)
 # Other tests to come back to later are listed in testing.md.
 
 [global]
@@ -23,3 +25,11 @@ rw=randwrite
 [randrw-50-50]
 rw=randrw
 rwmixread=50
+
+# Random writes with a flush after every 3 writes, so 1 in 4 of fio's operations is a flush.
+# fdatasync on the raw device makes the kernel send NBD_CMD_FLUSH, which the bridge turns into the
+# RPC flush. (The kernel may split a large write into several NBD requests, so among the bridge's
+# requests the flushes are a little under 25%.)
+[randwrite-flush]
+rw=randwrite
+fdatasync=3

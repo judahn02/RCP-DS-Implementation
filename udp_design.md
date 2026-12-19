@@ -309,7 +309,7 @@ operation. `heartbeats` counts heartbeats sent while waiting. The clock check us
 one-packet trips: REQUEST_ID (B1 → QUEUED) out and READY (ASSIGNED → B2) back.
 
 Scripts: `TRANSPORT=udp` (scripts/config.sh) builds the server and the bridges with the feature,
-and `scripts/run_traced_test.sh TAG udp` runs a whole traced test over UDP.
+and `scripts/run_traced_test.sh TAG udp length file` runs a whole traced test over UDP.
 
 ## 11. Constants (starting values, to tune with traces)
 

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Run from your own machine to test every client VM at once (CLIENT_IPS in config.sh).
 # Start the server first: ssh root@<server> and run scripts/server.sh there.
-# For UDP or tcp2, set TRANSPORT for both: e.g. TRANSPORT=tcp2 scripts/server.sh there, and
-# TRANSPORT=tcp2 scripts/run_clients.sh here (the bridges must be built the same way). The same for
-# ENCODING (see config.sh).
+# Attaching builds the bridges, so it needs TRANSPORT and ENCODING (see config.sh), the same as the
+# server's: e.g. TRANSPORT=tcp2 ENCODING=length STORAGE=file scripts/server.sh there, and
+# TRANSPORT=tcp2 ENCODING=length scripts/run_clients.sh here.
 #
 #   scripts/run_clients.sh          attach, run fio, then detach (also on Ctrl-C or failure)
 #   scripts/run_clients.sh attach   git pull, build, restart the bridge and (re)attach /dev/nbd0
@@ -54,6 +54,7 @@ detach_all() {
 }
 
 attach_all() {
+	transport_settings
 	echo "== pull, build and attach"
 	if ! on_all "cd $REMOTE_DIR && git pull --ff-only && TRACE=$TRACE TRANSPORT=$TRANSPORT ENCODING=$ENCODING scripts/client.sh prepare"; then
 		echo "== not every client is ready" >&2

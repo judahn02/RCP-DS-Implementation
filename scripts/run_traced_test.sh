@@ -2,17 +2,23 @@
 # Run from your own machine: one complete traced test with the server and one client, reached
 # through the jump host (JUMP_HOST and SSH_KEY in config.sh).
 #
-#   scripts/run_traced_test.sh [TAG] [norandommap] [tcp|udp|tcp2] [length|escape]
-#   FIO_RUNTIME=120 scripts/run_traced_test.sh long1      seconds per fio job (3 jobs)
-#   FIO_RUNTIME=90 scripts/run_traced_test.sh traced4 norandommap
-#   FIO_RUNTIME=90 scripts/run_traced_test.sh udp1 norandommap udp
-#   FIO_RUNTIME=90 scripts/run_traced_test.sh tcp2-1 tcp2
-#   FIO_RUNTIME=90 scripts/run_traced_test.sh tcp2-esc1 norandommap tcp2 escape
+#   scripts/run_traced_test.sh TAG tcp|udp|tcp2 length|escape memory|file [norandommap]
 #
-# TAG names the run (default: the time). norandommap adds norandommap=1 to the fio jobs, so the
-# I/O sizes stay uniform (see FIO_NORANDOMMAP in config.sh). tcp, udp or tcp2 picks the transport
-# the server and the bridge are built with (default: TRANSPORT in config.sh, tcp), and length or
-# escape the wire format (default: ENCODING in config.sh, length). Steps:
+#   FIO_RUNTIME=90 scripts/run_traced_test.sh traced9 tcp length file
+#   FIO_RUNTIME=90 scripts/run_traced_test.sh tcp2-esc1 tcp2 escape memory norandommap
+#
+# All four are required, in any order; nothing is assumed:
+#   TAG              names the run: its results go to traces/TAG/ and fio_results/TAG/. A tag
+#                    that's already there is refused, so a run never overwrites another.
+#   tcp|udp|tcp2     the transport the server and the bridge are built with
+#   length|escape    the wire format they are built with (see src/stubs.rs)
+#   memory|file      the server's storage (see src/shared_state.rs): memory is the first version,
+#                    which keeps data.txt in memory and rewrites all of it on each flush; file reads
+#                    and writes data.txt directly and syncs only what changed
+#   norandommap      optional: adds norandommap=1 to the fio jobs, so the I/O sizes stay uniform
+#                    from 4 KiB to 1 MiB (see FIO_NORANDOMMAP in config.sh)
+# FIO_RUNTIME (seconds per fio job, 4 jobs) and FIO_IODEPTH come from config.sh unless set.
+# Steps:
 #   1. clear old trace files (TRACE_DIR/rcp_*.bin) on the server and the client
 #   2. server: git pull, build, start the server with tracing in the background
 #   3. client: git pull, build, start the bridge with tracing, attach the disk, run fio, detach
@@ -28,27 +34,41 @@ cd "$(dirname "$0")"
 source ./config.sh
 cd ..
 
-tag=""
+usage="usage: $0 TAG tcp|udp|tcp2 length|escape memory|file [norandommap]"
+# Only the arguments count, not TRANSPORT, ENCODING or STORAGE from the environment.
+tag="" TRANSPORT="" ENCODING="" STORAGE=""
+set_once() { # set_once <variable> <value>: refuses a second value for the same setting
+	if [[ -n "${!1}" ]]; then
+		echo "$usage  (got both '${!1}' and '$2')" >&2
+		exit 1
+	fi
+	printf -v "$1" '%s' "$2"
+}
 for arg in "$@"; do
 	case "$arg" in
 		norandommap) FIO_NORANDOMMAP=1 ;;
-		tcp | udp | tcp2) TRANSPORT="$arg" ;;
-		length | escape) ENCODING="$arg" ;;
-		-*)
-			echo "usage: $0 [TAG] [norandommap] [tcp|udp|tcp2] [length|escape]" >&2
-			exit 1
-			;;
-		*)
-			if [[ -n "$tag" ]]; then
-				echo "usage: $0 [TAG] [norandommap] [tcp|udp|tcp2] [length|escape]  (got two tags: '$tag' and '$arg')" >&2
-				exit 1
-			fi
-			tag="$arg"
-			;;
+		tcp | udp | tcp2) set_once TRANSPORT "$arg" ;;
+		length | escape) set_once ENCODING "$arg" ;;
+		memory | file) set_once STORAGE "$arg" ;;
+		-*) echo "$usage" >&2; exit 1 ;;
+		*) set_once tag "$arg" ;;
 	esac
 done
-tag="${tag:-$(date +%Y%m%d-%H%M%S)}"
+missing=()
+[[ -n "$tag" ]] || missing+=(TAG)
+[[ -n "$TRANSPORT" ]] || missing+=("tcp|udp|tcp2")
+[[ -n "$ENCODING" ]] || missing+=("length|escape")
+[[ -n "$STORAGE" ]] || missing+=("memory|file")
+if ((${#missing[@]})); then
+	echo "$usage  (missing: ${missing[*]})" >&2
+	exit 1
+fi
+if [[ -e "traces/$tag" || -e "fio_results/$tag" ]]; then
+	echo "the tag '$tag' is already used (traces/$tag or fio_results/$tag): pick another" >&2
+	exit 1
+fi
 transport_settings
+storage_settings
 read -ra clients <<< "$CLIENT_IPS"
 client="${clients[0]}"
 opts=(-i "$SSH_KEY" -o "ProxyCommand=ssh -i $SSH_KEY -W %h:%p $JUMP_HOST" -o ConnectTimeout=10
@@ -104,7 +124,7 @@ if [[ -e "traces/$tag" || -e "fio_results/$tag" ]]; then
 fi
 fio_note=""
 [[ "$FIO_NORANDOMMAP" == 1 ]] && fio_note=", norandommap"
-step "traced test '$tag' over $TRANSPORT ($ENCODING): server $SERVER_IP, client $client, fio ${FIO_RUNTIME}s x 3 jobs$fio_note"
+step "traced test '$tag' over $TRANSPORT ($ENCODING, $STORAGE storage): server $SERVER_IP, client $client, fio ${FIO_RUNTIME}s x 4 jobs$fio_note"
 
 step "1. clearing old trace files"
 on "$SERVER_IP" "rm -f $TRACE_DIR/rcp_*.bin" || exit 1
@@ -122,7 +142,7 @@ fi
 # server.sh execs the server, so the saved PID is the server's own.
 started=1
 on "$SERVER_IP" "cd $REMOTE_DIR || exit 1
-	TRACE=1 TRACE_DIR=$TRACE_DIR TRANSPORT=$TRANSPORT ENCODING=$ENCODING setsid nohup scripts/server.sh > $server_log 2>&1 < /dev/null &
+	TRACE=1 TRACE_DIR=$TRACE_DIR TRANSPORT=$TRANSPORT ENCODING=$ENCODING STORAGE=$STORAGE setsid nohup scripts/server.sh > $server_log 2>&1 < /dev/null &
 	echo \$! > $server_pid_file
 	echo \"started scripts/server.sh (PID \$!); it pulls, builds, then listens. Log: $server_log\"" || exit 1
 # Wait for it to pull, build and listen, showing its log as it goes.
@@ -154,7 +174,7 @@ step "3. client: pull, attach, fio, detach"
 on "$client" "cd $REMOTE_DIR && git pull --ff-only" || exit 1
 step "3. client: build, start the bridge, attach the disk"
 on "$client" "cd $REMOTE_DIR && TRACE=1 TRANSPORT=$TRANSPORT ENCODING=$ENCODING scripts/client.sh prepare" || exit 1
-step "3. client: fio, 3 jobs x ${FIO_RUNTIME}s, should finish about $(date -d "+$((3 * FIO_RUNTIME + 5)) seconds" +%T)"
+step "3. client: fio, 4 jobs x ${FIO_RUNTIME}s, should finish about $(date -d "+$((4 * FIO_RUNTIME + 5)) seconds" +%T)"
 on "$client" "cd $REMOTE_DIR && TRACE=1 RUN_TAG=$tag FIO_RUNTIME=$FIO_RUNTIME FIO_IODEPTH=$FIO_IODEPTH \
 	FIO_NORANDOMMAP=$FIO_NORANDOMMAP scripts/client.sh fio" || exit 1
 step "3. client: detach the disk and stop the bridge"

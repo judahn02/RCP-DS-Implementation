@@ -11,8 +11,9 @@ latency logs (*_lat.N.log), or folders, which are searched for both. For example
 
 Prints metrics 1-5 per operation, a clock check, and (with fio logs) the side metric.
 Saves trace_stacked.png (needs matplotlib): the mean of each metric, stacked. With fio logs, one
-panel per fio job (randread, randwrite, and the randrw-50-50 mix with a read and a write column),
-each on its own scale; without them, one panel for reads and one for writes. With --csv it also saves the joined table, into --out (default: the first folder given, or the current folder).
+panel per fio job (randread, randwrite, the randrw-50-50 mix with a read and a write column, and
+randwrite-flush with a write and a flush column), all on one scale, 0-6 ms, so runs can be compared by eye
+(a bar past 6 ms is cut off at the top, with its real height written on it); without them, one panel for reads and one for writes. With --csv it also saves the joined table, into --out (default: the first folder given, or the current folder).
 
 Clock bounds: chrony_tracking.txt (and chrony_sourcestats.txt) next to a trace file, as saved by
 collect_traces.sh, give that VM's clock error bound. A bridge's bound plus the server's bound is
@@ -30,7 +31,9 @@ Metrics 1 and 4 use both VMs' clocks; the rest use one clock each.
 Side metric: fio latency - (B5 - B1) summed over the bridge requests that made up the fio I/O.
 
 The trace files record which transport the build used (TCP, UDP or TCP2) and its wire format
-(escape or length; files from before the format was recorded are escape). Under UDP and TCP2 the
+(escape or length; files from before the format was recorded are escape). The server's trace
+also records its storage (memory or file, see src/shared_state.rs; files from before it was
+recorded are memory, the only version then), which goes in the titles. Under UDP and TCP2 the
 report also prints two parts of metric 1 per operation: queue wait (server clock: a request waiting
 for a free worker) and send call (the call on its way to the server). Under UDP these are
 QUEUED -> ASSIGNED and B2 -> S1 (both clocks); under TCP2, S1 -> ASSIGNED and B1 -> B2 (bridge
@@ -77,6 +80,10 @@ DTYPES = {
     (BRIDGE_KIND, 1): np.dtype(BRIDGE_FIELDS),
     (BRIDGE_KIND, 2): np.dtype(BRIDGE_FIELDS + [("pack_ns", "<u4"), ("unpack_ns", "<u4")]),
 }
+# The encode/decode build (commit de836cc, reverted; traced6 is from it) also wrote version 2 bridge
+# files, but with C0 and C1 (call_traced's start and end) after B0..B6 instead of the pack times.
+# In that build TCP and UDP packed the call before B1 and unpacked the reply after B5, like TCP2.
+ENCODE_DECODE_DTYPE = np.dtype(BRIDGE_FIELDS[:3] + [("c", "<u8", (2,))] + BRIDGE_FIELDS[3:])
 
 # Server event kinds (src/trace.rs). QUEUED is UDP only, ASSIGNED UDP and TCP2. UNPACK_CALL and
 # PACK_REPLY (version 2) hold durations, not times.
@@ -86,6 +93,9 @@ PACK_PARTS = ["bridge pack", "server unpack", "server pack", "bridge unpack"]
 TRANSPORTS = {0: "TCP", 1: "UDP", 2: "TCP2"}
 # The wire format (src/stubs.rs). Files from before it was recorded have 0 there: they were escape.
 ENCODINGS = {0: "escape", 1: "length"}
+# The server's storage (src/shared_state.rs). Files from before it was recorded have 0 there: the
+# server always kept its data in memory then. Bridge files always have 0, since the bridge has none.
+STORAGES = {0: "memory", 1: "memory", 2: "file"}
 OPS = {0: "read", 1: "write", 3: "flush"}
 METRICS_TCP = ["1 request", "2 handler", "3 idle", "4 return", "5 ack"]
 # Under UDP and TCP2 metric 3 isn't waiting for a heartbeat: it's the worker packing the reply before
@@ -93,16 +103,41 @@ METRICS_TCP = ["1 request", "2 handler", "3 idle", "4 return", "5 ack"]
 METRICS_UDP = ["1 request", "2 handler", "3 pack reply", "4 return", "5 ack"]
 METRICS = METRICS_TCP  # main() switches it to METRICS_UDP for UDP and TCP2 traces
 
+# The plot's legend: what each metric holds under each transport (trace_points.md). None leaves a
+# metric out of the legend (TCP2 has no ack, so metric 5 is always 0).
+LEGEND = {
+    "TCP": ["1 request: get an ID, pack + send the call, unpack it", "2 handler",
+            "3 idle: the result waits for a heartbeat", "4 return: pack, send, unpack the reply", "5 ack"],
+    "UDP": ["1 request: get an ID + worker, pack + send the call, unpack it", "2 handler",
+            "3 pack reply", "4 return: send the reply's pieces", "5 ack"],
+    "TCP2": ["1 request: send the call frame, queue, unpack it", "2 handler", "3 pack reply",
+             "4 return: send the result frame", None],
+}
+# The encode/decode build (see ENCODE_DECODE_DTYPE): TCP and UDP packed and unpacked like TCP2.
+LEGEND["TCP*"] = ["1 request: get an ID, send the call, unpack it", "2 handler",
+                  "3 idle: the result waits for a heartbeat", "4 return: pack, send the reply", "5 ack"]
+LEGEND["UDP*"] = ["1 request: get an ID + worker, send the call, unpack it", "2 handler",
+                  "3 pack reply", "4 return: send the reply's pieces", "5 ack"]
+LEGEND["TCP2*"] = LEGEND["TCP2"]
+# Where the bridge packs before B1 and unpacks after B5, neither is in any bar.
+NOT_IN_BARS = ["not in the bars: the bridge packing the call", "and unpacking the reply (see pack total)"]
+LEGEND_NOTE = {"TCP2": NOT_IN_BARS, "TCP*": NOT_IN_BARS[:1] + ["and unpacking the reply"],
+               "UDP*": NOT_IN_BARS[:1] + ["and unpacking the reply"], "TCP2*": NOT_IN_BARS}
+
 
 def read_trace(path):
-    """Returns (kind, records, dropped, transport, encoding) for one trace file. transport: "TCP",
-    "UDP" or "TCP2"; encoding: the wire format, "escape" or "length"."""
+    """Returns (kind, records, dropped, transport, encoding, storage) for one trace file. transport:
+    "TCP", "UDP" or "TCP2"; encoding: the wire format, "escape" or "length"; storage: the server's,
+    "memory" or "file" (None for a bridge file)."""
     data = Path(path).read_bytes()
     if len(data) < 16 or data[:8] != MAGIC:
         raise ValueError(f"{path}: not a trace file")
-    version, kind, transport, size, encoding = struct.unpack_from("<HBBHB", data, 8)
+    version, kind, transport, size, encoding, storage = struct.unpack_from("<HBBHBB", data, 8)
     dtype = DTYPES.get((kind, version))
-    if dtype is None or size != dtype.itemsize or transport not in TRANSPORTS or encoding not in ENCODINGS:
+    if (kind, version, size) == (BRIDGE_KIND, 2, ENCODE_DECODE_DTYPE.itemsize):
+        dtype = ENCODE_DECODE_DTYPE
+    if dtype is None or size != dtype.itemsize or transport not in TRANSPORTS or encoding not in ENCODINGS \
+            or storage not in STORAGES:
         raise ValueError(f"{path}: unsupported trace (version {version}, kind {kind}, record size {size})")
     pos, parts, dropped = 16, [], 0
     while pos + 8 <= len(data):
@@ -113,7 +148,8 @@ def read_trace(path):
         parts.append(np.frombuffer(data, dtype, available, pos))
         pos += count * size
     records = np.concatenate(parts) if parts else np.empty(0, dtype)
-    return kind, records, dropped, TRANSPORTS[transport], ENCODINGS[encoding]
+    storage = STORAGES[storage] if kind == SERVER_KIND else None
+    return kind, records, dropped, TRANSPORTS[transport], ENCODINGS[encoding], storage
 
 
 def read_fio_log(path):
@@ -282,10 +318,15 @@ def join(bridge, client, server):
     return t
 
 
-def trips(t, transport):
+def trips(t, transport, encode_decode=False):
     """The call's and the reply's trips between the VMs, (call, reply, note), in ns per request.
     With the pack parts (version 2), the packing inside each trip is taken out, so they are pure
-    transfer under every transport; without them, note says what else is inside."""
+    transfer under every transport; without them, note says what else is inside. encode_decode:
+    the traces come from the encode/decode build (see ENCODE_DECODE_DTYPE)."""
+    if encode_decode and transport == "TCP":
+        return t["S1"] - t["B2"], t["B4"] - t["S4"], "encode/decode build: reply includes server packing"
+    if encode_decode and transport == "UDP":
+        return t["S1"] - t["B2"], t["B4"] - t["S4"], "encode/decode build: pure transfer"
     if transport == "TCP2":
         return t["S1"] - t["B1"], t["B4"] - t["S4"], "pure transfer"
     call, reply = t["S1"] - t["B2"], t["B4"] - t["S4"]
@@ -407,54 +448,66 @@ def plot_pack_size(plt, t, out_dir, transport):
     return path
 
 
-def plot_stacked(plt, t, out_dir, clients, bounds, sigmas, jobs, transport):
+def plot_stacked(plt, t, out_dir, clients, bounds, sigmas, jobs, legend, label):
     """Mean time in each of metrics 1-5, stacked. With fio logs, one panel per fio job, showing
-    the operations that job made (randrw-50-50: a read and a write column). Without them, one panel
-    for reads and one for writes. Each panel has its own scale, since totals can differ a lot.
+    the operations that job made (randrw-50-50: a read and a write column; randwrite-flush: a write
+    and a flush column). Without fio logs, one panel per operation. Every panel has the same scale,
+    0-6 ms, so panels and runs can be compared by eye.
+    A bar taller than that is cut off at the top, with its real height written on it.
     The legend notes each client's clock bound (bounds/sigmas in ns, None when unknown), which
-    applies to metrics 1 and 4, the two that use both VMs' clocks."""
+    applies to metrics 1 and 4, the two that use both VMs' clocks. legend: the LEGEND entry to use;
+    label: the run's transport, wire format and storage, for the title."""
     panels = []  # (title, [(op, mask)])
     if jobs:
         for i, job in enumerate(jobs):
             in_job = t["job"] == i
             # Leave out an operation the job barely made (e.g. a stray read at a job boundary).
-            cols = [(op, in_job & (t["op"] == op)) for op in (0, 1)]
+            cols = [(op, in_job & (t["op"] == op)) for op in (0, 1, 3)]
             cols = [(op, m) for op, m in cols if m.sum() >= max(1, 0.01 * in_job.sum())]
             if cols:
                 panels.append((job["name"], cols))
     else:
-        panels = [(OPS[op], [(op, t["op"] == op)]) for op in (0, 1) if (t["op"] == op).any()]
+        panels = [(OPS[op], [(op, t["op"] == op)]) for op in (0, 1, 3) if (t["op"] == op).any()]
     if not panels:
         return None
+
+    # One scale for every panel, in ms. Change it here to suit a set of runs.
+    limit = 6
 
     widths = [len(cols) for _, cols in panels]
     fig, axes = plt.subplots(1, len(panels), figsize=(3 + 2.2 * sum(widths), 5), squeeze=False,
                              gridspec_kw={"width_ratios": widths})
     bars = []
     for ax, (title, cols) in zip(axes[0], panels):
-        means = [[t[m][mask].mean() for m in METRICS] for _, mask in cols]
-        unit, scale = ("ms", 1e6) if max(map(sum, means)) >= 1e6 else ("us", 1e3)
-        top = 0.0
+        means = [[t[m][mask].mean() / 1e6 for m in METRICS] for _, mask in cols]  # ms
         for x, col in enumerate(means):
             bottom = 0.0
             for v, c in zip(col, COLORS):
-                bar = ax.bar(x, v / scale, bottom=bottom, color=c, width=0.55)
+                bar = ax.bar(x, v, bottom=bottom, color=c, width=0.55)  # drawing stops at the limit
                 if len(bars) < len(METRICS):  # one handle per stage for the legend
                     bars.append(bar)
-                bottom += v / scale
-            ax.text(x, bottom, f"{bottom:.2f} {unit}", ha="center", va="bottom", fontsize=9)
-            top = max(top, bottom)
+                bottom += v
+            text = f"{bottom:.2f} ms" if bottom < 1000 else f"{bottom / 1000:.2f} s"
+            if bottom <= limit:
+                ax.text(x, bottom, text, ha="center", va="bottom", fontsize=9)
+            else:  # cut off: write the real height inside the top of the bar
+                ax.text(x, limit * 0.98, f"▲ {text}", ha="center", va="top", fontsize=9,
+                        color="white", fontweight="bold")
         ax.set_xticks(range(len(cols)), [f"{OPS[op]}\n(n={int(mask.sum())})" for op, mask in cols])
         ax.set_xlim(-0.6, len(cols) - 0.4)
-        ax.set_ylim(0, top * 1.08)
-        ax.set_ylabel(f"mean time ({unit})")
+        ax.set_ylim(0, limit)
+        ax.set_ylabel("mean time (ms)")
         ax.set_title(title, fontsize=10)
-    fig.suptitle(f"Where a request's time goes (mean of each stage, {transport})")
+    fig.suptitle(f"Where a request's time goes (mean of each stage, {label})")
 
-    # Legend: the stages top to bottom, as stacked, then the clock bounds.
-    handles = bars[::-1]
-    names = METRICS[::-1]
+    # Legend: the stages top to bottom, as stacked, then any note and the clock bounds.
     blank = plt.Rectangle((0, 0), 0, 0, alpha=0)
+    pairs = [(bar, name) for bar, name in zip(bars, LEGEND[legend]) if name is not None]
+    handles = [bar for bar, _ in pairs][::-1]
+    names = [name for _, name in pairs][::-1]
+    for line in LEGEND_NOTE.get(legend, []):
+        handles.append(blank)
+        names.append(line)
     handles.append(blank)
     names.append("clock bound, metrics 1 and 4:")
     for n, name in enumerate(clients):
@@ -475,7 +528,7 @@ def plot_stacked(plt, t, out_dir, clients, bounds, sigmas, jobs, transport):
 
 
 def dump(path):
-    kind, records, dropped, transport, encoding = read_trace(path)
+    kind, records, dropped, transport, encoding, storage = read_trace(path)
     w = csv.writer(sys.stdout)
     if kind == SERVER_KIND:
         w.writerow(["req_id", "kind", "t_ns"])
@@ -488,7 +541,8 @@ def dump(path):
         for r in records:
             w.writerow([r["cookie"], r["op"], r["offset"], r["length"], r["req_id"], r["heartbeats"],
                         r["error"]] + list(r["b"]) + [r[k] for k in packs])
-    print(f"# {len(records)} records, {dropped} dropped, {transport}, {encoding}", file=sys.stderr)
+    where = f", {storage} storage" if storage else ""
+    print(f"# {len(records)} records, {dropped} dropped, {transport}, {encoding}{where}", file=sys.stderr)
 
 
 def main():
@@ -508,10 +562,12 @@ def main():
         ap.error("give trace files, fio logs, or folders")
 
     bins, logs = collect(args.paths)
-    bridges, servers, bridge_dirs, server_dirs, transports = [], [], [], [], set()
+    bridges, servers, bridge_dirs, server_dirs, transports, storages = [], [], [], [], set(), set()
     for p in bins:
-        kind, records, dropped, transport, encoding = read_trace(p)
+        kind, records, dropped, transport, encoding, storage = read_trace(p)
         transports.add((transport, encoding))
+        if storage:
+            storages.add(storage)
         if kind == SERVER_KIND:
             servers.append(records)
             server_dirs.append(p.parent)
@@ -523,7 +579,8 @@ def main():
             bridge_dirs.append(p.parent)
         name = "server" if kind == SERVER_KIND else "bridge"
         note = f", {dropped} DROPPED" if dropped else ""
-        print(f"{p}: {name}, {transport}, {encoding}, {len(records)} records{note}")
+        where = f", {storage} storage" if storage else ""
+        print(f"{p}: {name}, {transport}, {encoding}{where}, {len(records)} records{note}")
     if not servers:
         sys.exit("no server trace (rcp_server_*.bin) found: copy it from the server VM too, "
                  "e.g. scripts/fetch_trace.sh TAG <server ip>")
@@ -533,8 +590,19 @@ def main():
     if len(transports) > 1:
         sys.exit("these traces come from builds with different transports or wire formats: "
                  "report on one run at a time")
+    if len(storages) > 1:
+        sys.exit("these server traces come from builds with different storage (memory and file): "
+                 "report on one run at a time")
     transport, encoding = transports.pop()
-    label = f"{transport}, {encoding}"  # for titles
+    storage = storages.pop()
+    label = f"{transport}, {encoding}, {storage} storage"  # for titles
+    encode_decode = "c" in bridges[0].dtype.names
+    legend = transport + ("*" if encode_decode else "")  # which LEGEND entry the plot uses
+    if encode_decode:
+        label += ", encode/decode build"
+        print("(bridge traces from the encode/decode build, commit de836cc: the bridge packed the call "
+              "before B1 and unpacked the reply after B5, so neither is in metrics 1-5 (they are in "
+              "'before B1' and 'after B5'), unlike the TCP and UDP builds before and after it)")
     udp = transport == "UDP"
     tcp2 = transport == "TCP2"
     global METRICS
@@ -595,7 +663,7 @@ def main():
         print(f"\nmeans per fio job (us; the plot's numbers)")
         print(f"  {'job':<16}{'op':<7}{'n':>7}" + "".join(f"{m:>11}" for m in METRICS + ["total"]))
         for i, job in enumerate(jobs):
-            for op in (0, 1):
+            for op in (0, 1, 3):
                 mask = (t["job"] == i) & (t["op"] == op)
                 if mask.any():
                     print(f"  {job['name']:<16}{OPS[op]:<7}{int(mask.sum()):>7}"
@@ -606,10 +674,10 @@ def main():
 
     # The trips between the VMs: how long the call and the reply took to cross. The one carrying
     # the data (a write's call, a read's reply) also gets a rate.
-    call, reply, note = trips(t, transport)
+    call, reply, note = trips(t, transport, encode_decode)
     print(f"\ntrips between the VMs ({note}; us)")
     print(f"  {'op':<7}{'trip':<7}{'n':>7}{'mean':>10}{'median':>10}{'mean size':>12}{'data rate':>13}")
-    for op in (1, 0):
+    for op in (1, 0, 3):
         mask = t["op"] == op
         if not mask.any():
             continue
@@ -720,7 +788,7 @@ def main():
     saved = []
     plt = pyplot()
     if plt:
-        path = plot_stacked(plt, t, out_dir, clients, bounds, sigmas, jobs, label)
+        path = plot_stacked(plt, t, out_dir, clients, bounds, sigmas, jobs, legend, label)
         if path:
             saved.append(path)
         if "pack total" in t:

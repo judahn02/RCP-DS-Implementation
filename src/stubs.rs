@@ -307,6 +307,106 @@ mod tests {
         }
     }
 
+    // The bytes each format adds on top of the values' own bytes. Length: 5 per value, whatever is in
+    // it. Escape: each value's type name, then J[; J] between values; and every J inside a value
+    // doubled, so it depends on the data.
+    #[test]
+    fn overhead_per_format() {
+        let call = [
+            Param::U8s(b"write".as_slice().into()),
+            Param::I32(7),
+            Param::U8s(b"aJbJJc".as_slice().into()), // 3 J bytes
+        ];
+        let values = 5 + 4 + 6;
+        assert_eq!(packed(length::pack_into, &call).len(), values + 3 * 5);
+        // "u8[]J[" + "i32J[" + "u8[]J[", two "J]", one extra byte per J
+        assert_eq!(packed(escape::pack_into, &call).len(), values + (6 + 5 + 6) + 2 * 2 + 3);
+    }
+
+    // Sizes, not a check: cargo test --release pack_size -- --ignored --nocapture
+    // The read and write messages the bridge and the server send, packed in both formats, for every
+    // I/O size fio picks (4 KiB to 1 MiB in 4 KiB steps, each once, so the average is the average of
+    // a uniform pick, as with norandommap). The transport's own framing is the same for both
+    // formats, so it's left out.
+    #[test]
+    #[ignore]
+    fn pack_size() {
+        // A small fixed-seed generator (xorshift64), so every run gives the same numbers.
+        struct Xorshift(u64);
+        impl Xorshift {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+            fn bytes(&mut self, n: usize) -> Box<[u8]> {
+                (0..n).map(|_| (self.next() >> 56) as u8).collect()
+            }
+        }
+        let mut rng = Xorshift(0x9E37_79B9_7F4A_7C15);
+        const ID: i32 = 123_456; // a request ID with no J byte
+        // What's inside each block: fio's default (random bytes; about 1 in 256 is a J), blocks never
+        // written (zeros), and the worst case for escape (every byte a J).
+        type Fill = fn(&mut Xorshift, usize) -> Box<[u8]>;
+        let fills: [(&str, Fill); 3] = [
+            ("random", |r, n| r.bytes(n)),
+            ("zeros", |_, n| vec![0; n].into()),
+            ("all J", |_, n| vec![b'J'; n].into()),
+        ];
+        let sizes: Vec<usize> = (1..=256).map(|k| k * 4096).collect();
+        let mean_size = sizes.iter().sum::<usize>() as f64 / sizes.len() as f64;
+        println!("each message's size, averaged over {} I/O sizes from 4 KiB to 1 MiB (mean {:.0} KiB)",
+            sizes.len(), mean_size / 1024.0);
+        println!("  {:<8} {:<12} {:>12} {:>12} {:>9} {:>12} {:>9} {:>14}",
+            "data", "message", "values B", "escape B", "extra", "length B", "extra", "escape-length");
+        let row = |data: &str, message: &str, values: f64, esc: f64, len: f64| {
+            println!("  {data:<8} {message:<12} {values:>12.1} {esc:>12.1} {:>8.3}% {len:>12.1} {:>8.4}% {:>11.1} B",
+                (esc - values) / values * 100.0, (len - values) / values * 100.0, esc - len);
+        };
+        for (data, fill) in fills {
+            // [values, escape, length] summed over the sizes, for the write call and the read reply
+            let (mut write, mut reply) = ([0usize; 3], [0usize; 3]);
+            for &n in &sizes {
+                let block = fill(&mut rng, n);
+                // An offset in the 256 MiB disk, 4 KiB aligned, as the bridge sends it.
+                let offset = ((rng.next() % (65536 - 256)) * 4096) as i32;
+                // TCP and UDP send the name, the request ID, then the arguments (tcp2 has no ID).
+                let call = [Param::U8s(b"write".as_slice().into()), Param::I32(ID), Param::I32(offset), Param::U8s(block.clone())];
+                write[0] += 5 + 4 + 4 + n;
+                write[1] += packed(escape::pack_into, &call).len();
+                write[2] += packed(length::pack_into, &call).len();
+                // A read's reply: the status byte, then the block.
+                let results = [Param::U8s(block)];
+                reply[0] += 1 + n;
+                reply[1] += 1 + packed(escape::pack_into, &results).len();
+                reply[2] += 1 + packed(length::pack_into, &results).len();
+            }
+            let avg = |s: [usize; 3]| s.map(|x| x as f64 / sizes.len() as f64);
+            let [v, e, l] = avg(write);
+            row(data, "write call", v, e, l);
+            let [v, e, l] = avg(reply);
+            row(data, "read reply", v, e, l);
+        }
+        // The small messages: the same size whatever the I/O size (numbers without a J byte).
+        let small: [(&str, usize, Vec<Param>, bool); 7] = [
+            ("read call", 4 + 4 + 4 + 4, vec![Param::U8s(b"read".as_slice().into()), Param::I32(ID), Param::I32(4096), Param::I32(65536)], false),
+            ("write reply", 1 + 4, vec![Param::I32(65536)], true),
+            ("flush call", 5, vec![Param::U8s(b"flush".as_slice().into())], false),
+            ("flush reply", 1 + 4, vec![Param::I32(0)], true),
+            // TCP only: getting a request ID, then a heartbeat per wait and the ack.
+            ("request_id", 10, vec![Param::U8s(b"request_id".as_slice().into())], false),
+            ("heartbeat", 9 + 4, vec![Param::U8s(b"heartbeat".as_slice().into()), Param::I32(ID)], false),
+            ("ack", 3 + 4, vec![Param::U8s(b"ack".as_slice().into()), Param::I32(ID)], false),
+        ];
+        for (message, values, params, is_reply) in small {
+            let status = usize::from(is_reply);
+            let esc = (status + packed(escape::pack_into, &params).len()) as f64;
+            let len = (status + packed(length::pack_into, &params).len()) as f64;
+            row("-", message, values as f64, esc, len);
+        }
+    }
+
     #[test]
     fn neither_format_reads_the_other() {
         let params = [Param::U8s(b"write".as_slice().into()), Param::I32(3)];

@@ -18,3 +18,7 @@ tcp2 = []
 # Use the first wire format, with J as an escape byte (src/stubs/escape.rs), instead of the
 # length-prefixed one (src/stubs/length.rs). Both ends must be built the same way.
 escape = []
+# Keep data.txt in memory and rewrite the whole file on each flush: the first version of the
+# server's storage (src/shared_state/memory.rs), instead of reading and writing the file directly
+# (src/shared_state/file.rs). Only the server uses it.
+memory = []

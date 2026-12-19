@@ -69,7 +69,7 @@ Check with `chronyc sources` (the `PHC0` line should be marked `*`) and `chronyc
 Through the jump host (`JUMP_HOST` and `SSH_KEY` in `scripts/config.sh`), with the server and one client, one command does all of it:
 
 ```bash
-FIO_RUNTIME=120 scripts/run_traced_test.sh <tag>
+FIO_RUNTIME=120 scripts/run_traced_test.sh <tag> <tcp|udp|tcp2> <length|escape> [norandommap]
 ```
 
 It does the following:
@@ -80,12 +80,12 @@ It does the following:
 5. Copies everything to `traces/<tag>/` and `fio_results/<tag>/` (with `scripts/fetch_trace.sh`).
 6. Prints the report.
 
-Add `udp` or `tcp2` (`FIO_RUNTIME=90 scripts/run_traced_test.sh udp1 norandommap udp`) to build and run the server and the bridge with that transport; `tcp` is the default (`TRANSPORT` in `scripts/config.sh`). Add `norandommap` after the tag (`FIO_RUNTIME=90 scripts/run_traced_test.sh traced4 norandommap`) to run fio with `norandommap=1`. fio then stops shortening I/Os that overlap blocks already used in a pass, so the sizes stay uniform from 4 KiB to 1 MiB. Without it, small sizes dominate. The server must not already be running. A run makes about 325 bytes of trace and fio logs per request, about 4 MB per minute at the first run's 214 requests/s.
+The tag, the transport, the wire format and the server's storage (`memory` or `file`) are all required, in any order, and a tag that's already used is refused (see [readme.md](readme.md)). For example, `FIO_RUNTIME=90 scripts/run_traced_test.sh udp1 udp length file norandommap`. `norandommap` runs fio with `norandommap=1`. fio then stops shortening I/Os that overlap blocks already used in a pass, so the sizes stay uniform from 4 KiB to 1 MiB. Without it, small sizes dominate. The server must not already be running. A run makes about 325 bytes of trace and fio logs per request, about 4 MB per minute at the first run's 214 requests/s.
 
 Without the jump host, step by step:
 
-1. Server VM: `TRACE=1 scripts/server.sh` (for UDP or tcp2: `TRACE=1 TRANSPORT=tcp2 scripts/server.sh`, and the same `TRANSPORT` on the `run_clients.sh attach` below too; the same for `ENCODING=escape`, the first wire format)
-2. Here: `TRACE=1 scripts/run_clients.sh attach`, then `TRACE=1 scripts/run_clients.sh fio` (fio also writes per-I/O logs, copied back to `fio_results/<run>/`), then `scripts/run_clients.sh detach`.
+1. Server VM: `TRACE=1 TRANSPORT=tcp2 ENCODING=length STORAGE=file scripts/server.sh` (all three are required; use the same transport and format on the `run_clients.sh attach` below)
+2. Here: `TRACE=1 TRANSPORT=tcp2 ENCODING=length scripts/run_clients.sh attach`, then `TRACE=1 scripts/run_clients.sh fio` (fio also writes per-I/O logs, copied back to `fio_results/<run>/`), then `scripts/run_clients.sh detach`.
 3. Here, a second or more after the run: `scripts/collect_traces.sh` copies the trace files and a chrony snapshot from every VM to `traces/<time>/<vm ip>/`. The snapshot is taken at collection time, so collect soon after the run.
 4. `python3 scripts/trace_report.py traces/<time>/ fio_results/<run>/` prints:
    - metrics 1–5 per operation (mean, p50, p99, p99.9);
@@ -96,7 +96,7 @@ Without the jump host, step by step:
    - the clock check for each client, next to its bound;
    - the side metric.
 
-   It saves `trace_stacked.png`: the mean time in each of metrics 1–5, stacked, with one panel per fio job: `randread`, `randwrite`, and `randrw-50-50` with a read and a write column. The jobs run one after another, so each request is assigned to a job by when it happened. It also prints the same means as a table. Each panel has its own scale (µs or ms), so compare panels by the total printed above each bar, not by bar height. The legend notes each client's clock bound, which applies to metrics 1 and 4. Without fio logs, the plot has one panel for reads and one for writes. With trace version 2 it also saves `trace_pack_size.png`: the pack total against the NBD request's size, per 64 KiB interval the median with a bar from the 10th to the 90th percentile and the mean as a dashed line, reads and writes side by side. Options:
+   It saves `trace_stacked.png`: the mean time in each of metrics 1–5, stacked, with one panel per fio job: `randread`, `randwrite`, and `randrw-50-50` with a read and a write column. The jobs run one after another, so each request is assigned to a job by when it happened. It also prints the same means as a table. Each panel has its own scale (µs or ms), so compare panels by the total printed above each bar, not by bar height. The legend says what each metric holds under the run's transport (under tcp2 the bridge's own packing and unpacking fall outside the bars, and metric 5 is left out since there is no ack), and notes each client's clock bound, which applies to metrics 1 and 4. Without fio logs, the plot has one panel for reads and one for writes. With trace version 2 it also saves `trace_pack_size.png`: the pack total against the NBD request's size, per 64 KiB interval the median with a bar from the 10th to the 90th percentile and the mean as a dashed line, reads and writes side by side. Options:
    - `--csv` saves the joined table;
    - `--dump <file>.bin` prints one trace file as CSV.
 
