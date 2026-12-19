@@ -229,6 +229,38 @@ The tag, transport, wire format and storage are required, as for `run_traced_tes
 
 It prints each check with `PASS` or `FAIL`, and the first `hexdump` lines of each region as evidence, then detaches, stops the bridge and the server, and copies the output to `nbd_check/TAG/`. It overwrites those 3 MiB of the disk. On a client VM with the server already running, `TRANSPORT=tcp ENCODING=length scripts/client.sh verify` runs the same check, saving its output in `fio_results/`.
 
+### Part 3: the benchmark sweep (raw device, then filesystem)
+
+Two commands from your own machine, raw first, since the filesystem run wipes the disk:
+
+```bash
+SWEEP_RUNTIME=20 scripts/run_sweep.sh sweep1 tcp length file raw
+```
+
+```bash
+SWEEP_RUNTIME=20 scripts/run_sweep.sh sweep1 tcp length file fs
+```
+
+The tag, transport, wire format, storage and mode (`raw` or `fs`) are required. `fs` is refused until a `raw` sweep with the same tag and settings exists, and a tag's mode can't be run twice. Each runs `scripts/sweep_client.sh` on the first client VM:
+
+- **`raw`** benchmarks `/dev/nbd0` itself.
+- **`fs`** runs `mkfs.ext4` and mounts the disk, then checks the filesystem with ordinary work. It copies a source tree in (`/usr/include` and this repository's files, about 60 MB), unmounts, mounts again, and compares every file's SHA-256 (`fs_check.txt`). Then it benchmarks a file on the mount.
+
+Each point is a separate fio run with `direct=1`, over 128 MiB (`SWEEP_SIZE`), for `SWEEP_RUNTIME` seconds after a 2 s warm-up:
+
+| Sweep | Points | Fixed |
+|---|---|---|
+| `bs` | block size 4k, 16k, 64k, 256k, 1m | random 50/50, queue depth 16 |
+| `qd` | queue depth 1, 2, 4, 8, 16, 32 | random 50/50, 64 KiB |
+| `mix` | reads 0, 25, 50, 75, 100 % | random, 64 KiB, queue depth 16 |
+| `flush` | random writes, `fdatasync` after every N writes: never, 64, 16, 4, 1 | 64 KiB, queue depth 16 |
+
+`bs_64k`, `qd_16` and `mix_50` are the same point run three times, so they should agree. Name sweeps after the mode to run only those (e.g. `... raw bs mix flush`). All four take about 21 × (`SWEEP_RUNTIME` + 3) s per mode.
+
+The results land in `sweeps/TAG/raw/` and `sweeps/TAG/fs/` (fio's JSON per point). `scripts/sweep_report.py sweeps/TAG` (run automatically) draws `sweeps/TAG/report/`:
+- `sweep_bs.png`, `sweep_qd.png`, `sweep_mix.png`, `sweep_flush.png`: throughput, then read and write completion latency at p50, p99 and p99.9, with raw device and filesystem on the same axes. The flush figure adds the latency of the `fdatasync` calls;
+- `points.md`: every point's throughput, IOPS and latency percentiles, and the filesystem check.
+
 ### Running the pieces by hand
 
 The server, on the server VM (git pull, build, start; Ctrl-C to stop):
