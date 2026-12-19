@@ -20,6 +20,9 @@
 
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Mutex;
+use std::thread;
 
 use super::rpc_runtime_client::{CallTrace, RpcClient, RpcError};
 use crate::shared_state::MAX_DATA_SIZE;
@@ -35,6 +38,12 @@ const MAX_REQUEST: u32 = 32 * 1024 * 1024;
 
 // The NBD port nbd-client connects to unless told otherwise.
 const DEFAULT_LISTEN_PORT: u16 = 10809;
+
+// How many requests the bridge works on at once. The kernel sends requests without waiting for
+// replies (fio keeps 16 outstanding at iodepth 16), and NBD lets replies go back in any order, so
+// each worker makes its own RPC call and replies as soon as it's done. 1 would handle them one at
+// a time, as the bridge used to.
+const WORKERS: usize = 16;
 
 // ---- Handshake constants ----
 const NBDMAGIC: u64 = 0x4e42444d41474943; // "NBDMAGIC"
@@ -134,7 +143,7 @@ pub fn nbd_main(args: &[String]) {
 		let result = stream.and_then(|stream| {
 			let peer = stream.peer_addr()?;
 			println!("connection from {peer}");
-			serve(&mut client, stream, count_j)
+			serve(&mut client, host, port, stream, count_j)
 		});
 		match result {
 			Ok(()) => println!("connection closed"),
@@ -153,11 +162,12 @@ fn usage() -> ! {
 }
 
 // One NBD connection: the handshake, then requests until the client disconnects.
+// client makes the final flush; the workers each connect their own to host:port.
 // count_j: count the J bytes in each block for the trace (--sizes).
-fn serve(client: &mut RpcClient, mut stream: TcpStream, count_j: bool) -> io::Result<()> {
+fn serve(client: &mut RpcClient, host: &str, port: u16, mut stream: TcpStream, count_j: bool) -> io::Result<()> {
 	stream.set_nodelay(true)?;
 	if handshake(&mut stream)? {
-		transmission(client, &mut stream, count_j)?;
+		transmission(client, host, port, stream, count_j)?;
 	}
 	Ok(())
 }
@@ -252,20 +262,77 @@ struct Request {
 	length: u32,
 }
 
-// Handles requests one at a time until the client sends CMD_DISC or closes the connection.
-fn transmission(client: &mut RpcClient, stream: &mut TcpStream, count_j: bool) -> io::Result<()> {
+// One request the reader has taken in, waiting for a worker.
+struct Job {
+	request: Request,
+	// A write's data (read off the socket by the reader); empty for the rest.
+	data: Vec<u8>,
+	// B0: when the request's header was read. 0 when not tracing.
+	received: u64,
+}
+
+// Handles requests until the client sends CMD_DISC or closes the connection, up to WORKERS at once.
+//   - This thread is the reader: it reads each request (and a write's data) off the socket, in
+//     order, and queues it.
+//   - WORKERS worker threads each take a request, make the RPC call with their own RpcClient, and
+//     write the reply. Replies go back in whatever order the calls finish; the cookie tells the
+//     kernel which request each one answers. The socket's writing side is behind a lock, so two
+//     replies never mix.
+// A flush covers every write already replied to (its data is on the server by then), which is what
+// NBD asks; it doesn't wait for writes still in progress. On CMD_DISC the reader stops, the workers
+// finish what's queued, and then the last flush is made with client.
+fn transmission(client: &mut RpcClient, host: &str, port: u16, stream: TcpStream, count_j: bool) -> io::Result<()> {
 	let tracing = trace::bridge_on();
+	// Each worker's own connection to the server, made before any request is taken.
+	let mut clients = Vec::with_capacity(WORKERS);
+	for _ in 0..WORKERS {
+		clients.push(RpcClient::new(host, port).map_err(|e| {
+			io::Error::other(format!("a worker could not connect to the storage server: {e:?}"))
+		})?);
+	}
+	let writer = Mutex::new(stream.try_clone()?);
+	// The first error writing a reply, if any: the connection is broken then.
+	let write_error: Mutex<Option<io::Error>> = Mutex::new(None);
+	// Bounded: when every worker is busy and the queue is full, the reader waits.
+	let (queue, jobs) = mpsc::sync_channel::<Job>(WORKERS);
+	let jobs = Mutex::new(jobs);
+
+	let ended = thread::scope(|scope| {
+		for mut worker_client in clients {
+			let (jobs, writer, write_error) = (&jobs, &writer, &write_error);
+			scope.spawn(move || {
+				work(&mut worker_client, jobs, writer, write_error, tracing, count_j);
+			});
+		}
+		let ended = read_requests(stream, &queue, tracing);
+		// Closing the queue lets the workers finish what's in it and stop; the scope then waits for them.
+		drop(queue);
+		ended
+	});
+
+	if let Some(e) = write_error.into_inner().unwrap() {
+		return Err(e);
+	}
+	if ended? {
+		// CMD_DISC: no reply. Save what was written before letting go.
+		let _ = nbd_flush(client, None);
+	}
+	Ok(())
+}
+
+// The reader: reads requests off the socket and queues them, until CMD_DISC (returns true) or the
+// client closes the connection (returns false).
+fn read_requests(mut stream: TcpStream, queue: &mpsc::SyncSender<Job>, tracing: bool) -> io::Result<bool> {
 	loop {
 		let mut header = [0u8; 28];
 		match stream.read_exact(&mut header) {
 			Ok(()) => {}
-			// Closed without CMD_DISC: treat it like one.
-			Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+			// Closed without CMD_DISC: stop, but with no final flush, as before.
+			Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
 			Err(e) => return Err(e),
 		}
 		// B0: the request's header has been read. Only used when tracing.
 		let received = if tracing { now_ns() } else { 0 };
-		let mut call = CallTrace::default();
 		// Layout: magic u32, command flags u16, command u16, cookie u64, offset u64, length u32.
 		// The command flags (like FUA) are ignored: none are offered in TRANSMISSION_FLAGS.
 		if u32::from_be_bytes(header[0..4].try_into().unwrap()) != REQUEST_MAGIC {
@@ -277,56 +344,74 @@ fn transmission(client: &mut RpcClient, stream: &mut TcpStream, count_j: bool) -
 			offset: u64::from_be_bytes(header[16..24].try_into().unwrap()),
 			length: u32::from_be_bytes(header[24..28].try_into().unwrap()),
 		};
-
-		// The NBD error sent back, for the commands that are traced, and the block that went with
-		// it (a read's data or a write's, kept for counting its J bytes; empty for the rest).
-		let sent = match request.command {
-			CMD_READ => match nbd_read(client, &request, tracing.then_some(&mut call)) {
-				Ok(bytes) => {
-					simple_reply(stream, request.cookie, 0, &bytes)?;
-					Some((0, bytes.into_vec()))
-				}
-				Err(error) => {
-					simple_reply(stream, request.cookie, error, &[])?;
-					Some((error, Vec::new()))
-				}
-			},
+		let mut data = Vec::new();
+		match request.command {
+			CMD_DISC => return Ok(true),
 			CMD_WRITE => {
 				// The data follows the header, and must be read even if the write is refused,
 				// or it would be mistaken for the next request.
 				if request.length > MAX_REQUEST {
 					return Err(invalid("write too large"));
 				}
-				let mut data = vec![0u8; request.length as usize];
+				data = vec![0u8; request.length as usize];
 				stream.read_exact(&mut data)?;
+			}
+			_ => {}
+		}
+		if queue.send(Job { request, data, received }).is_err() {
+			return Err(io::Error::other("the workers stopped"));
+		}
+	}
+}
+
+// A worker: takes requests off the queue until it's closed and empty, and answers each one.
+fn work(
+	client: &mut RpcClient,
+	jobs: &Mutex<Receiver<Job>>,
+	writer: &Mutex<TcpStream>,
+	write_error: &Mutex<Option<io::Error>>,
+	tracing: bool,
+	count_j: bool,
+) {
+	loop {
+		// The lock is only held while taking one job, not while working on it.
+		let next = jobs.lock().unwrap().recv();
+		let Ok(Job { request, data, received }) = next else { return };
+		let mut call = CallTrace::default();
+
+		// The NBD error and the reply's data, and (for the commands that are traced) the block that
+		// went with the request: a read's data or a write's, kept for counting its J bytes.
+		let (error, reply, block) = match request.command {
+			CMD_READ => match nbd_read(client, &request, tracing.then_some(&mut call)) {
+				Ok(bytes) => (0, bytes.into_vec(), Some(Vec::new())),
+				Err(error) => (error, Vec::new(), Some(Vec::new())),
+			},
+			CMD_WRITE => {
 				let error = nbd_write(client, &request, &data, tracing.then_some(&mut call)).err().unwrap_or(0);
-				simple_reply(stream, request.cookie, error, &[])?;
-				Some((error, data))
+				(error, Vec::new(), Some(data))
 			}
 			CMD_FLUSH => {
 				let error = nbd_flush(client, tracing.then_some(&mut call)).err().unwrap_or(0);
-				simple_reply(stream, request.cookie, error, &[])?;
-				Some((error, Vec::new()))
-			}
-			CMD_DISC => {
-				// No reply. Save what was written before letting go.
-				let _ = nbd_flush(client, None);
-				return Ok(());
+				(error, Vec::new(), Some(Vec::new()))
 			}
 			// Trim, write zeroes, etc. aren't offered, so a client shouldn't send them.
-			_ => {
-				simple_reply(stream, request.cookie, EINVAL, &[])?;
-				None
-			}
+			_ => (EINVAL, Vec::new(), None),
 		};
+		let sent = simple_reply(&mut writer.lock().unwrap(), request.cookie, error, &reply);
+		if let Err(e) = sent {
+			// The connection is broken; keep taking jobs so the reader is never stuck on a full queue.
+			write_error.lock().unwrap().get_or_insert(e);
+			continue;
+		}
 
 		if tracing {
-			if let Some((error, block)) = sent {
+			if let Some(block) = block {
 				let replied = now_ns(); // B6: the reply has been written to the kernel
-				// After B6, so the count is in no metric. It holds up the next request a little
-				// (about as long as packing the block in the length format), before its B0.
+				// After B6, so the count is in no metric. It holds up this worker's next request a
+				// little (about as long as packing the block in the length format).
+				let counted = if request.command == CMD_READ { &reply } else { &block };
 				let j_count = if count_j {
-					block.iter().filter(|&&b| b == b'J').count() as u32
+					counted.iter().filter(|&&b| b == b'J').count() as u32
 				} else {
 					trace::NOT_COUNTED
 				};

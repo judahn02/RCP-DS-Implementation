@@ -12,6 +12,8 @@ These run from `scripts/nbd.fio` (via `scripts/client.sh` or `scripts/run_client
 
 All use `direct=1` (skips the client's page cache), queue depth 16 and 30 s per test, set in `scripts/config.sh`.
 
+The NBD device itself (attaching, its size, a `dd` pattern read back with `dd` and `hexdump`, detaching and attaching again) is checked by `scripts/run_nbd_check.sh`, or `scripts/client.sh verify` on a client VM; see [readme.md](readme.md).
+
 ## Tests to revisit
 
 | Test | Why it matters | How (fio settings) | Part 3 task |

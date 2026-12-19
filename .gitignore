@@ -13,3 +13,9 @@ rcp_server.log
 
 # Request traces copied back by scripts/collect_traces.sh
 traces/
+
+# NBD check evidence copied back by scripts/run_nbd_check.sh
+nbd_check/
+
+# Part 3 sweep results and report from scripts/run_sweep.sh
+sweeps/

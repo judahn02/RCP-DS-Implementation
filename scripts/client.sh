@@ -4,6 +4,9 @@
 #   scripts/client.sh prepare    build, start the bridge and attach /dev/nbd0
 #   scripts/client.sh fio        run the fio jobs against /dev/nbd0 (it must be attached)
 #   scripts/client.sh cleanup    detach /dev/nbd0 and stop the bridge
+#   scripts/client.sh verify     build, start the bridge, and check the NBD deliverables: attach,
+#                                the size, a dd pattern read back with dd and hexdump, detach and
+#                                attach again. Prints the evidence and saves it in fio_results/.
 #
 # The RPC server must already be running (scripts/server.sh on the server VM).
 # fio uses the raw block device with no filesystem, so several clients can share one disk.
@@ -28,7 +31,8 @@ bridge_running() {
 	[[ -f "$bridge_pid_file" ]] && kill -0 "$(cat "$bridge_pid_file")" 2>/dev/null
 }
 
-prepare() {
+# Build and start the bridge (it listens for nbd-client), without attaching.
+start_bridge() {
 	transport_settings
 	cleanup
 	echo "building the bridge with TRANSPORT=$TRANSPORT ENCODING=$ENCODING"
@@ -61,9 +65,146 @@ prepare() {
 		fi
 		sleep 0.1
 	done
+}
 
+attach() {
 	nbd-client -b 4096 localhost "$NBD_PORT" "$NBD_DEV"
+}
+
+prepare() {
+	start_bridge
+	attach
 	echo "attached $NBD_DEV: $(blockdev --getsize64 "$NBD_DEV") bytes"
+}
+
+# ---- verify: the NBD deliverables ----
+#   1. nbd-client attaches without error, and blockdev --getsize64 reports the size the bridge
+#      advertises (read from its log, so it's what the server side really sent)
+#   2. a pattern written with dd reads back identically with dd and with hexdump, at the start of
+#      the disk, its middle, and its last MiB (ending exactly at the advertised size)
+#   3. nbd-client -d detaches cleanly, and attaching again works, with the pattern still there
+# Writes use direct I/O and fsync, so they go through NBD, the bridge and the RPC to the server
+# (and send a flush), not into this VM's page cache; dd reads use direct I/O too, and hexdump reads
+# after the cache is dropped, so what comes back comes from the server.
+# The pattern: 16-byte lines "RCP-NBD xxxxxxxx", xxxxxxxx being the line's own offset on the disk / 16,
+# so a block landing in the wrong place shows. Every client writes the same bytes at an offset, so
+# two clients verifying at once can't spoil each other's check.
+# Overwrites those 3 MiB of the disk. Ends by detaching and stopping the bridge.
+verify() {
+	mkdir -p "$project_dir/fio_results"
+	local out="$project_dir/fio_results/nbd_verify_${RUN_TAG:-$(date +%Y%m%d-%H%M%S)}_$(hostname).txt"
+	exec > >(tee "$out") 2>&1
+	trap cleanup EXIT
+	echo "NBD check on $(hostname), $(date '+%F %T'): server $SERVER_IP:$SERVER_PORT," \
+		"TRANSPORT=$TRANSPORT ENCODING=$ENCODING"
+	start_bridge
+	local tmp mib=$((1024 * 1024)) failed=0 step1=0 step2=0
+	tmp="$(mktemp -d)"
+
+	# What the bridge advertises, from its log line "NBD bridge: <N> MiB disk on ...", written just
+	# after it starts listening.
+	local advertised="" _
+	for _ in $(seq 50); do
+		advertised="$(sed -n 's/^NBD bridge: \([0-9]*\) MiB disk.*/\1/p' "$bridge_log" | head -n 1)"
+		[[ -n "$advertised" ]] && break
+		sleep 0.1
+	done
+	if [[ -z "$advertised" ]]; then
+		echo "!! no 'NBD bridge: <N> MiB disk' line in $bridge_log"
+		exit 1
+	fi
+	advertised=$((advertised * mib))
+	local regions=(0 $((advertised / mib / 2)) $((advertised / mib - 1)))  # in MiB
+
+	echo
+	echo "== 1. attach, and the size"
+	local size
+	if attach; then
+		size="$(blockdev --getsize64 "$NBD_DEV")"
+		echo "nbd-client -b 4096 localhost $NBD_PORT $NBD_DEV: exited 0"
+		echo "blockdev --getsize64 $NBD_DEV: $size bytes; the bridge advertises $advertised bytes"
+		if [[ "$size" == "$advertised" ]]; then
+			echo "1. PASS"
+		else
+			echo "1. FAIL: the sizes differ"
+			step1=1
+		fi
+	else
+		echo "1. FAIL: nbd-client could not attach"
+		exit 1
+	fi
+
+	echo
+	echo "== 2. a pattern written with dd, read back with dd and hexdump"
+	local r
+	for r in "${regions[@]}"; do
+		python3 -c "import sys
+first = $r * $mib // 16
+sys.stdout.buffer.write(b''.join(b'RCP-NBD %08x' % (first + i) for i in range($mib // 16)))" \
+			> "$tmp/pattern_$r"
+		dd if="$tmp/pattern_$r" of="$NBD_DEV" bs=1M seek="$r" count=1 oflag=direct conv=fsync,notrunc status=none
+		dd if="$NBD_DEV" of="$tmp/dd_$r" bs=1M skip="$r" count=1 iflag=direct status=none
+		blockdev --flushbufs "$NBD_DEV"  # drop the page cache, so hexdump reads from the server
+		# hexdump the pattern, dd's copy, and the disk itself, as bytes only (no offset column:
+		# the disk's lines are numbered from where the region starts, the files' from 0).
+		local bytes=(-v -e '16/1 "%02x " "\n"')
+		hexdump "${bytes[@]}" "$tmp/pattern_$r" > "$tmp/pattern_$r.hex"
+		hexdump "${bytes[@]}" "$tmp/dd_$r" > "$tmp/dd_$r.hex"
+		hexdump "${bytes[@]}" -s $((r * mib)) -n "$mib" "$NBD_DEV" > "$tmp/dev_$r.hex"
+		local where="at $r MiB (bytes $((r * mib)) to $(((r + 1) * mib)))" ok=1
+		cmp -s "$tmp/pattern_$r" "$tmp/dd_$r" || { echo "$where: dd read back DIFFERENT bytes"; ok=0; }
+		cmp -s "$tmp/pattern_$r.hex" "$tmp/dev_$r.hex" || { echo "$where: hexdump of the disk DIFFERS"; ok=0; }
+		cmp -s "$tmp/pattern_$r.hex" "$tmp/dd_$r.hex" || ok=0
+		if (( ok )); then
+			echo "$where: dd read back identical; hexdump of the disk identical"
+		else
+			{ diff "$tmp/pattern_$r.hex" "$tmp/dev_$r.hex" || true; } | head -n 6 | sed 's/^/    /'
+			step2=1
+		fi
+		# The evidence: the region's first lines, as hexdump shows them on the disk.
+		hexdump -C -s $((r * mib)) -n 32 "$NBD_DEV" | head -n 2 | sed 's/^/    /'
+	done
+	if (( step2 == 0 )); then echo "2. PASS"; else echo "2. FAIL"; fi
+
+	echo
+	echo "== 3. detach, then attach again"
+	local step3=0
+	if nbd-client -d "$NBD_DEV"; then
+		echo "nbd-client -d $NBD_DEV: exited 0"
+	else
+		echo "nbd-client -d $NBD_DEV: FAILED"
+		step3=1
+	fi
+	local _ free=0
+	for _ in $(seq 50); do
+		if ! nbd-client -c "$NBD_DEV" > /dev/null 2>&1; then free=1; break; fi
+		sleep 0.1
+	done
+	if (( free )); then echo "nbd-client -c $NBD_DEV: not connected (detached)"; else echo "$NBD_DEV is still attached"; step3=1; fi
+	if attach; then
+		size="$(blockdev --getsize64 "$NBD_DEV")"
+		echo "attached again: nbd-client exited 0, $size bytes"
+		[[ "$size" == "$advertised" ]] || { echo "the size differs from $advertised"; step3=1; }
+		for r in "${regions[@]}"; do
+			dd if="$NBD_DEV" of="$tmp/again_$r" bs=1M skip="$r" count=1 iflag=direct status=none
+			if cmp -s "$tmp/pattern_$r" "$tmp/again_$r"; then
+				echo "pattern at $r MiB still there after attaching again (stored on the server)"
+			else
+				echo "pattern at $r MiB DIFFERS after attaching again"
+				step3=1
+			fi
+		done
+	else
+		echo "attaching again FAILED"
+		step3=1
+	fi
+	if (( step3 == 0 )); then echo "3. PASS"; else echo "3. FAIL"; fi
+	failed=$(( step1 || step2 || step3 ))
+
+	rm -rf "$tmp"
+	echo
+	if (( failed == 0 )); then echo "NBD check: PASS (evidence saved in $out)"; else echo "NBD check: FAIL (see $out)"; fi
+	return "$failed"
 }
 
 run_fio() {
@@ -125,13 +266,14 @@ case "${1:-all}" in
 	prepare) prepare ;;
 	fio) run_fio ;;
 	cleanup) cleanup ;;
+	verify) verify ;;
 	all)
 		trap cleanup EXIT
 		prepare
 		run_fio
 		;;
 	*)
-		echo "usage: $0 [all|prepare|fio|cleanup]" >&2
+		echo "usage: $0 [all|prepare|fio|cleanup|verify]" >&2
 		exit 1
 		;;
 esac

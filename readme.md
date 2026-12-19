@@ -211,6 +211,24 @@ FIO_RUNTIME=90 scripts/run_traced_test.sh store-mem1 tcp2 length memory norandom
 
 To print a run's report again later: `python3 scripts/trace_report.py traces/TAG/ fio_results/TAG/`. What the report and plots show: [testing.md](testing.md) and [trace_points.md](trace_points.md).
 
+### Checking the NBD device (the deliverables)
+
+One command, from your own machine, checks that the device works:
+
+```bash
+scripts/run_nbd_check.sh nbd1 tcp length file
+```
+
+The tag, transport, wire format and storage are required, as for `run_traced_test.sh`, and a used tag is refused. The script starts the server (without tracing), then runs `scripts/client.sh verify` on the first client VM, which checks:
+
+| Deliverable | How it's checked |
+|---|---|
+| `nbd-client` attaches without error, and `blockdev --getsize64` reports the size the server advertises | `nbd-client` must exit 0; the size must equal the one in the bridge's own log line (`NBD bridge: 256 MiB disk`), 268,435,456 bytes |
+| A pattern written with `dd` reads back identically with `dd` and `hexdump` | 1 MiB written with `dd` at the start, the middle and the last MiB of the disk (ending exactly at its size), with direct I/O and fsync, so it reaches the server. Read back with `dd` (direct I/O) and compared byte for byte, and `hexdump` of the disk itself (after dropping the cache) compared with `hexdump` of the pattern. Each 16-byte line of the pattern reads `RCP-NBD xxxxxxxx`, its own offset on the disk / 16, so a misplaced block would show |
+| `nbd-client -d /dev/nbd0` detaches cleanly, and you can attach again | `nbd-client -d` must exit 0 and `nbd-client -c` then report the device free; attaching again must work with the same size, and the pattern must still be there (it lives on the server) |
+
+It prints each check with `PASS` or `FAIL`, and the first `hexdump` lines of each region as evidence, then detaches, stops the bridge and the server, and copies the output to `nbd_check/TAG/`. It overwrites those 3 MiB of the disk. On a client VM with the server already running, `TRANSPORT=tcp ENCODING=length scripts/client.sh verify` runs the same check, saving its output in `fio_results/`.
+
 ### Running the pieces by hand
 
 The server, on the server VM (git pull, build, start; Ctrl-C to stop):
