@@ -42,7 +42,7 @@ const FILL_CHUNK: usize = 1024 * 1024;
 
 
 pub fn client_main(args: &[String]) {
-    // Checks and expects: client <host> <port> [old] [seed] [zipf | uniform] [size=<MiB>]
+    // Checks and expects: client <host> <port> [old | bounds] [seed] [zipf | uniform] [size=<MiB>]
 	let (host, port) = match args {
 		[host, port, ..] if !host.is_empty() => match port.parse::<u16>() {
 			Ok(port) => (host.as_str(), port),
@@ -67,12 +67,14 @@ pub fn client_main(args: &[String]) {
 	// a number is the seed (random if left out); "zipf" or "uniform" picks the sizes (zipf if left out);
 	// size=<MiB> fills only that much of the data (all FILE_SIZE bytes if left out).
 	let mut old = false;
+	let mut bounds = false;
 	let mut seed = None;
 	let mut sizes = SizeKind::Zipf;
 	let mut file_size = FILE_SIZE;
 	for arg in &args[2..] {
 		match arg.as_str() {
 			"old" => old = true,
+			"bounds" => bounds = true,
 			"zipf" => sizes = SizeKind::Zipf,
 			"uniform" => sizes = SizeKind::Uniform,
 			other => match other.strip_prefix("size=") {
@@ -89,7 +91,9 @@ pub fn client_main(args: &[String]) {
 			},
 		}
 	}
-	let passed = if old {
+	let passed = if bounds {
+		bounds_test(&mut client)
+	} else if old {
 		old_test(&mut client)
 	} else {
 		rw_test(&mut client, seed.unwrap_or_else(|| rand::rng().random()), sizes, file_size)
@@ -100,8 +104,70 @@ pub fn client_main(args: &[String]) {
 }
 
 fn usage() -> ! {
-	eprintln!("usage: rcp_implementation client <host> <port> [old] [seed] [zipf | uniform] [size=<MiB>]");
+	eprintln!("usage: rcp_implementation client <host> <port> [old | bounds] [seed] [zipf | uniform] [size=<MiB>]");
 	std::process::exit(1);
+}
+
+// ---- Bounds test ----
+
+// Sends reads and writes inside the store, at its very end, and outside it (past the end, negative,
+// too large), and checks that the server accepts exactly the ones inside. For each accepted one
+// that moves data, prints the system call the server's file storage should make, as
+// "expect: pread64|pwrite64 <count> <offset>", for scripts/bounds_strace.sh to compare with what
+// the server really made. Run it against a fresh server: it writes at the start and the end of the
+// store (with memory storage, the server then holds all 256 MiB).
+fn bounds_test(client: &mut RpcClient) -> bool {
+	const MAX: i32 = crate::shared_state::MAX_DATA_SIZE as i32;
+	const B: i32 = 4096;
+	// (inside the store?, what, offset, length); writes send length bytes.
+	let requests: [(bool, &str, i32, i32); 14] = [
+		(true, "write", 0, B),
+		(true, "read", 0, B),
+		(true, "write", MAX - B, B), // its last byte is the store's last byte
+		(true, "read", MAX - B, B),
+		(true, "read", MAX, 0), // empty, at the very end: allowed, and needs no system call
+		(false, "read", MAX - B + 1, B), // one byte past the end
+		(false, "write", MAX - B + 1, B),
+		(false, "read", MAX, 1),
+		(false, "read", -1, 10),
+		(false, "read", 0, -1),
+		(false, "write", -B, B),
+		(false, "read", i32::MAX, 1),
+		(false, "write", i32::MAX, 1),
+		(false, "read", 0, i32::MAX), // 2 GiB: refused before the server makes a buffer for it
+	];
+	println!("{:<8}{:>12}{:>12}  {:<9}{}", "request", "offset", "length", "expected", "result");
+	let mut passed = true;
+	for (inside, name, offset, length) in requests {
+		let result = if name == "read" {
+			let mut bytes: Box<[u8]> = Box::new([]);
+			client.call("read", (offset, length), &mut bytes).map(|()| bytes.len() == length as usize)
+		} else {
+			let data = vec![0x5Au8; length.max(0) as usize];
+			let mut written = 0i32;
+			client.call("write", (offset, &data[..]), &mut written).map(|()| written == length)
+		};
+		let (outcome, ok) = match result {
+			Ok(true) => ("accepted", inside),
+			Ok(false) => ("accepted, wrong size", false),
+			Err(RpcError::Failed) => ("refused", !inside),
+			Err(e) => {
+				println!("{name:<8}{offset:>12}{length:>12}  error: {e:?}");
+				passed = false;
+				continue;
+			}
+		};
+		let expected = if inside { "accepted" } else { "refused" };
+		println!("{name:<8}{offset:>12}{length:>12}  {expected:<9}{outcome}{}", if ok { "" } else { "  <-- WRONG" });
+		passed &= ok;
+		if inside && ok && length > 0 {
+			let call = if name == "read" { "pread64" } else { "pwrite64" };
+			println!("expect: {call} {length} {offset}");
+		}
+	}
+	println!("{}", if passed { "bounds: every request inside the store was accepted, every one outside refused" }
+		else { "bounds: FAILED" });
+	passed
 }
 
 // ---- Read/write test ----

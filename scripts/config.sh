@@ -79,6 +79,8 @@ FIO_IODEPTH="${FIO_IODEPTH:-16}"
 # touch every block once, and it shortens an I/O that would overlap blocks already used, which
 # skews the sizes small. With norandommap the sizes stay uniform (some blocks are hit twice a pass).
 FIO_NORANDOMMAP="${FIO_NORANDOMMAP:-0}"
+# FIO_JOB=<name> runs only that job of scripts/nbd.fio (e.g. randrw-50-50); empty runs all of them.
+FIO_JOB="${FIO_JOB:-}"
 
 # Request timeline tracing (see testing.md). With TRACE=1, the server and the bridges record a
 # trace file in TRACE_DIR, and fio logs every I/O. TRACE_DIR is in RAM, so trace writes never touch
@@ -86,6 +88,10 @@ FIO_NORANDOMMAP="${FIO_NORANDOMMAP:-0}"
 # Turn it on per command (TRACE=1 scripts/server.sh, TRACE=1 scripts/run_clients.sh attach) or here.
 TRACE="${TRACE:-0}"
 TRACE_DIR="${TRACE_DIR:-/dev/shm}"
+# With TRACE=1 and SIZES=1, the bridge also counts the J bytes in each block (--sizes), so the report
+# can compare the message sizes of both wire formats (a table, trace_wire_sizes.png). Off unless asked for:
+# run_traced_test.sh's sizes argument.
+SIZES="${SIZES:-0}"
 
 # Reaching the VMs through a jump host (used by scripts/fetch_trace.sh). SSH_KEY is used for both
 # the jump host and the VM.

@@ -93,6 +93,11 @@ impl SharedState {
     // The bytes reach the OS's page cache, not necessarily the disk: see flush_to_disk().
     pub fn write_data(&self, offset: usize, bytes: &[u8]) -> Option<usize> {
         let end = offset.checked_add(bytes.len()).filter(|&end| end <= MAX_DATA_SIZE)?;
+        // An empty write is checked like any other, but changes nothing: growing the data for it
+        // would record a size the file doesn't have, and later reads of that range would fail.
+        if bytes.is_empty() {
+            return Some(0);
+        }
         let _guard = self.data_lock.write().unwrap(); // exclusive: everyone else waits
         if let Err(e) = self.data.write_all_at(bytes, offset as u64) {
             eprintln!("warning: write to {DATA_PATH} failed: {e}");

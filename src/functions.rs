@@ -158,3 +158,39 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     }
     digest
 }
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::{read, write};
+    use crate::shared_state::{DATA_PATH, MAX_DATA_SIZE, SharedState};
+    use std::fs;
+
+    // The numbers come off the wire as i32. Negative ones, and ranges that end past the store, are
+    // refused before the store is touched: the data and the file stay as they were.
+    // (0, i32::MAX) would need a 2 GiB buffer: it's refused before one is made.
+    #[test]
+    fn requests_outside_the_store_are_refused() {
+        let dir = std::env::temp_dir().join(format!("rcp_functions_bounds_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut state = SharedState::open(&dir).unwrap();
+        assert_eq!(write(&mut state, 0, b"hello"), Some(5));
+        state.flush_to_disk().unwrap();
+
+        let max = MAX_DATA_SIZE as i32;
+        for (offset, length) in [(-1, 10), (0, -1), (i32::MIN, 1), (1, i32::MIN), (max, 1), (max - 1, 2),
+                                 (i32::MAX, 1), (0, i32::MAX)] {
+            assert_eq!(read(&mut state, offset, length), None, "read({offset}, {length})");
+        }
+        for (offset, data) in [(-1, &b"x"[..]), (i32::MIN, b"x"), (max, b"x"), (max - 1, b"xy"), (i32::MAX, b"x")] {
+            assert_eq!(write(&mut state, offset, data), None, "write({offset}, {} bytes)", data.len());
+        }
+        // Inside the store, up to its last byte, is fine.
+        assert_eq!(read(&mut state, max - 2, 2).as_deref(), Some(&[0u8, 0][..]));
+
+        assert_eq!(state.data_size(), 5);
+        assert!(!state.needs_flush());
+        assert_eq!(fs::read(dir.join(DATA_PATH)).unwrap(), b"hello");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

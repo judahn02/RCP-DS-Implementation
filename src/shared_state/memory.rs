@@ -75,6 +75,11 @@ impl SharedState {
     // None if the data would grow past MAX_DATA_SIZE.
     pub fn write_data(&self, offset: usize, bytes: &[u8]) -> Option<usize> {
         let end = offset.checked_add(bytes.len()).filter(|&end| end <= MAX_DATA_SIZE)?;
+        // An empty write is checked like any other, but changes nothing: growing the data for it
+        // would record a size the file doesn't have, and later reads of that range would fail.
+        if bytes.is_empty() {
+            return Some(0);
+        }
         let mut data = self.data.write().unwrap(); // exclusive lock: everyone else waits
         if data.len() < end {
             data.resize(end, 0);

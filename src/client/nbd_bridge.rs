@@ -13,8 +13,10 @@
 //
 // Usage on the client machine:
 //   sudo modprobe nbd
-//   rcp_implementation nbd <server host> <server port> [listen port, default 10809] [--trace <file>]
+//   rcp_implementation nbd <server host> <server port> [listen port, default 10809] [--trace <file> [--sizes]]
 //   sudo nbd-client localhost 10809 /dev/nbd0      (disconnect with: sudo nbd-client -d /dev/nbd0)
+// --sizes (with --trace): also count the J bytes in each read's and write's block, so
+// trace_report.py can work out what the call and the reply would take in both wire formats.
 
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -80,6 +82,12 @@ const ENOSPC: u32 = 28;
 
 pub fn nbd_main(args: &[String]) {
 	let Ok((args, trace_path)) = trace::take_trace_arg(args) else { usage() };
+	let count_j = args.iter().any(|a| a == "--sizes");
+	let args: Vec<String> = args.into_iter().filter(|a| a != "--sizes").collect();
+	if count_j && trace_path.is_none() {
+		eprintln!("error: --sizes needs --trace: the counts go in the trace");
+		std::process::exit(1);
+	}
 	let (host, port, listen_port) = match args.as_slice() {
 		[host, port, rest @ ..] if rest.len() <= 1 => {
 			let port = port.parse::<u16>().unwrap_or_else(|_| usage());
@@ -114,6 +122,9 @@ pub fn nbd_main(args: &[String]) {
 			std::process::exit(1);
 		}
 		println!("tracing requests to {path}");
+		if count_j {
+			println!("counting the J bytes in each block (--sizes)");
+		}
 	}
 	println!("NBD bridge: {} MiB disk on {host}:{port}", DISK_SIZE / (1024 * 1024));
 	println!("listening on 127.0.0.1:{listen_port}; connect with: sudo nbd-client localhost {listen_port} /dev/nbd0");
@@ -123,7 +134,7 @@ pub fn nbd_main(args: &[String]) {
 		let result = stream.and_then(|stream| {
 			let peer = stream.peer_addr()?;
 			println!("connection from {peer}");
-			serve(&mut client, stream)
+			serve(&mut client, stream, count_j)
 		});
 		match result {
 			Ok(()) => println!("connection closed"),
@@ -136,16 +147,17 @@ pub fn nbd_main(args: &[String]) {
 
 fn usage() -> ! {
 	eprintln!(
-		"usage: rcp_implementation nbd <server host> <server port> [listen port, default {DEFAULT_LISTEN_PORT}] [--trace <file>]"
+		"usage: rcp_implementation nbd <server host> <server port> [listen port, default {DEFAULT_LISTEN_PORT}] [--trace <file> [--sizes]]"
 	);
 	std::process::exit(1);
 }
 
 // One NBD connection: the handshake, then requests until the client disconnects.
-fn serve(client: &mut RpcClient, mut stream: TcpStream) -> io::Result<()> {
+// count_j: count the J bytes in each block for the trace (--sizes).
+fn serve(client: &mut RpcClient, mut stream: TcpStream, count_j: bool) -> io::Result<()> {
 	stream.set_nodelay(true)?;
 	if handshake(&mut stream)? {
-		transmission(client, &mut stream)?;
+		transmission(client, &mut stream, count_j)?;
 	}
 	Ok(())
 }
@@ -241,7 +253,7 @@ struct Request {
 }
 
 // Handles requests one at a time until the client sends CMD_DISC or closes the connection.
-fn transmission(client: &mut RpcClient, stream: &mut TcpStream) -> io::Result<()> {
+fn transmission(client: &mut RpcClient, stream: &mut TcpStream, count_j: bool) -> io::Result<()> {
 	let tracing = trace::bridge_on();
 	loop {
 		let mut header = [0u8; 28];
@@ -266,21 +278,19 @@ fn transmission(client: &mut RpcClient, stream: &mut TcpStream) -> io::Result<()
 			length: u32::from_be_bytes(header[24..28].try_into().unwrap()),
 		};
 
-		// The NBD error sent back, for the commands that are traced.
-		let sent_error = match request.command {
-			CMD_READ => {
-				let error = match nbd_read(client, &request, tracing.then_some(&mut call)) {
-					Ok(bytes) => {
-						simple_reply(stream, request.cookie, 0, &bytes)?;
-						0
-					}
-					Err(error) => {
-						simple_reply(stream, request.cookie, error, &[])?;
-						error
-					}
-				};
-				Some(error)
-			}
+		// The NBD error sent back, for the commands that are traced, and the block that went with
+		// it (a read's data or a write's, kept for counting its J bytes; empty for the rest).
+		let sent = match request.command {
+			CMD_READ => match nbd_read(client, &request, tracing.then_some(&mut call)) {
+				Ok(bytes) => {
+					simple_reply(stream, request.cookie, 0, &bytes)?;
+					Some((0, bytes.into_vec()))
+				}
+				Err(error) => {
+					simple_reply(stream, request.cookie, error, &[])?;
+					Some((error, Vec::new()))
+				}
+			},
 			CMD_WRITE => {
 				// The data follows the header, and must be read even if the write is refused,
 				// or it would be mistaken for the next request.
@@ -291,12 +301,12 @@ fn transmission(client: &mut RpcClient, stream: &mut TcpStream) -> io::Result<()
 				stream.read_exact(&mut data)?;
 				let error = nbd_write(client, &request, &data, tracing.then_some(&mut call)).err().unwrap_or(0);
 				simple_reply(stream, request.cookie, error, &[])?;
-				Some(error)
+				Some((error, data))
 			}
 			CMD_FLUSH => {
 				let error = nbd_flush(client, tracing.then_some(&mut call)).err().unwrap_or(0);
 				simple_reply(stream, request.cookie, error, &[])?;
-				Some(error)
+				Some((error, Vec::new()))
 			}
 			CMD_DISC => {
 				// No reply. Save what was written before letting go.
@@ -311,7 +321,15 @@ fn transmission(client: &mut RpcClient, stream: &mut TcpStream) -> io::Result<()
 		};
 
 		if tracing {
-			if let Some(error) = sent_error {
+			if let Some((error, block)) = sent {
+				let replied = now_ns(); // B6: the reply has been written to the kernel
+				// After B6, so the count is in no metric. It holds up the next request a little
+				// (about as long as packing the block in the length format), before its B0.
+				let j_count = if count_j {
+					block.iter().filter(|&&b| b == b'J').count() as u32
+				} else {
+					trace::NOT_COUNTED
+				};
 				trace::bridge_record(BridgeRecord {
 					cookie: request.cookie,
 					offset: request.offset,
@@ -322,7 +340,7 @@ fn transmission(client: &mut RpcClient, stream: &mut TcpStream) -> io::Result<()
 						call.heartbeat_sent,
 						call.result_received,
 						call.ack_sent,
-						now_ns(), // B6: the reply has been written to the kernel
+						replied,
 					],
 					req_id: call.req_id,
 					length: request.length,
@@ -331,6 +349,9 @@ fn transmission(client: &mut RpcClient, stream: &mut TcpStream) -> io::Result<()
 					op: request.command as u8,
 					pack_ns: call.pack_ns,
 					unpack_ns: call.unpack_ns,
+					call_bytes: call.call_bytes,
+					reply_bytes: call.reply_bytes,
+					j_count,
 				});
 			}
 		}

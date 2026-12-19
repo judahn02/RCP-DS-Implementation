@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Run from your own machine: one complete traced test with the server and one client, reached
-# through the jump host (JUMP_HOST and SSH_KEY in config.sh).
+# Run from your own machine: one complete traced test with the server and one client (or two, with
+# two-clients), reached through the jump host (JUMP_HOST and SSH_KEY in config.sh).
 #
-#   scripts/run_traced_test.sh TAG tcp|udp|tcp2 length|escape memory|file [norandommap]
+#   scripts/run_traced_test.sh TAG tcp|udp|tcp2 length|escape memory|file [norandommap] [sizes] [two-clients]
 #
 #   FIO_RUNTIME=90 scripts/run_traced_test.sh traced9 tcp length file
 #   FIO_RUNTIME=90 scripts/run_traced_test.sh tcp2-esc1 tcp2 escape memory norandommap
+#   FIO_RUNTIME=90 scripts/run_traced_test.sh sizes1 tcp2 length memory norandommap sizes
+#   FIO_RUNTIME=90 scripts/run_traced_test.sh both1 tcp length file norandommap two-clients
 #
 # All four are required, in any order; nothing is assumed:
 #   TAG              names the run: its results go to traces/TAG/ and fio_results/TAG/. A tag
@@ -17,11 +19,20 @@
 #                    and writes data.txt directly and syncs only what changed
 #   norandommap      optional: adds norandommap=1 to the fio jobs, so the I/O sizes stay uniform
 #                    from 4 KiB to 1 MiB (see FIO_NORANDOMMAP in config.sh)
-# FIO_RUNTIME (seconds per fio job, 4 jobs) and FIO_IODEPTH come from config.sh unless set.
+#   sizes            optional: the bridge also counts the J bytes in each block, after B6 so no
+#                    metric changes, and the report adds the message sizes in both wire formats
+#                    (a table, also trace_wire_sizes.png). Every run records the sizes sent.
+#   two-clients      optional: the first two client VMs in CLIENT_IPS both run fio's 50/50 job
+#                    (randrw-50-50) against the server at the same time, each through its own
+#                    bridge, over the same 256 MiB disk. Their writes may overlap; the server runs
+#                    each request whole, so the later one wins. Only that job runs.
+# FIO_RUNTIME (seconds per fio job, 4 jobs, or 1 with two-clients) and FIO_IODEPTH come from
+# config.sh unless set.
 # Steps:
-#   1. clear old trace files (TRACE_DIR/rcp_*.bin) on the server and the client
+#   1. clear old trace files (TRACE_DIR/rcp_*.bin) on the server and the client(s)
 #   2. server: git pull, build, start the server with tracing in the background
-#   3. client: git pull, build, start the bridge with tracing, attach the disk, run fio, detach
+#   3. client(s): git pull, build, start the bridge with tracing, attach the disk, run fio, detach.
+#      With two clients each step runs on both at once, and fio starts on both at the same second.
 #   4. stop the server with SIGTERM, which (like Ctrl-C) writes the end of its trace and saves its
 #      data. Not SIGINT: a program started in the background by a script begins with SIGINT ignored.
 #   5. copy the traces, chrony snapshots and fio results here (fetch_trace.sh)
@@ -34,9 +45,9 @@ cd "$(dirname "$0")"
 source ./config.sh
 cd ..
 
-usage="usage: $0 TAG tcp|udp|tcp2 length|escape memory|file [norandommap]"
+usage="usage: $0 TAG tcp|udp|tcp2 length|escape memory|file [norandommap] [sizes] [two-clients]"
 # Only the arguments count, not TRANSPORT, ENCODING or STORAGE from the environment.
-tag="" TRANSPORT="" ENCODING="" STORAGE=""
+tag="" TRANSPORT="" ENCODING="" STORAGE="" two_clients=0
 set_once() { # set_once <variable> <value>: refuses a second value for the same setting
 	if [[ -n "${!1}" ]]; then
 		echo "$usage  (got both '${!1}' and '$2')" >&2
@@ -47,6 +58,8 @@ set_once() { # set_once <variable> <value>: refuses a second value for the same 
 for arg in "$@"; do
 	case "$arg" in
 		norandommap) FIO_NORANDOMMAP=1 ;;
+		sizes) SIZES=1 ;;
+		two-clients) two_clients=1 ;;
 		tcp | udp | tcp2) set_once TRANSPORT "$arg" ;;
 		length | escape) set_once ENCODING "$arg" ;;
 		memory | file) set_once STORAGE "$arg" ;;
@@ -70,7 +83,19 @@ fi
 transport_settings
 storage_settings
 read -ra clients <<< "$CLIENT_IPS"
-client="${clients[0]}"
+if [[ "$two_clients" == 1 ]]; then
+	if (( ${#clients[@]} < 2 )); then
+		echo "two-clients needs two client VMs in CLIENT_IPS (config.sh), not '$CLIENT_IPS'" >&2
+		exit 1
+	fi
+	run_on=("${clients[0]}" "${clients[1]}")
+	FIO_JOB=randrw-50-50
+	fio_jobs=1
+else
+	run_on=("${clients[0]}")
+	FIO_JOB=""
+	fio_jobs=4
+fi
 opts=(-i "$SSH_KEY" -o "ProxyCommand=ssh -i $SSH_KEY -W %h:%p $JUMP_HOST" -o ConnectTimeout=10
 	-o ServerAliveInterval=15)
 server_log="$REMOTE_DIR/rcp_server.log"
@@ -85,6 +110,21 @@ on() {  # on IP COMMAND: run COMMAND on that VM, with its output prefixed by the
 
 step() {
 	echo "== [$(date +%T)] $*"
+}
+
+on_clients() {  # on_clients COMMAND: run COMMAND on every client of this run at once; fails if any does
+	local pids=() ip failed=0
+	for ip in "${run_on[@]}"; do
+		on "$ip" "$1" &
+		pids+=($!)
+	done
+	for i in "${!pids[@]}"; do
+		if ! wait "${pids[$i]}"; then
+			echo "!! failed on ${run_on[$i]}" >&2
+			failed=1
+		fi
+	done
+	return "$failed"
 }
 
 # The server's PID: from the PID file, or else found by its command line ([r] keeps pgrep from
@@ -110,8 +150,8 @@ stop_server() {
 started=0
 abort() {
 	trap - EXIT INT TERM
-	echo "!! stopping: detaching the client and stopping the server" >&2
-	on "$client" "cd $REMOTE_DIR && scripts/client.sh cleanup"
+	echo "!! stopping: detaching the client(s) and stopping the server" >&2
+	on_clients "cd $REMOTE_DIR && scripts/client.sh cleanup"
 	[[ "$started" == 1 ]] && stop_server
 	exit 1
 }
@@ -124,11 +164,17 @@ if [[ -e "traces/$tag" || -e "fio_results/$tag" ]]; then
 fi
 fio_note=""
 [[ "$FIO_NORANDOMMAP" == 1 ]] && fio_note=", norandommap"
-step "traced test '$tag' over $TRANSPORT ($ENCODING, $STORAGE storage): server $SERVER_IP, client $client, fio ${FIO_RUNTIME}s x 4 jobs$fio_note"
+[[ "$SIZES" == 1 ]] && fio_note+=", counting J bytes (sizes)"
+if [[ "$two_clients" == 1 ]]; then
+	who="clients ${run_on[*]} at the same time, fio ${FIO_RUNTIME}s x the $FIO_JOB job"
+else
+	who="client ${run_on[0]}, fio ${FIO_RUNTIME}s x 4 jobs"
+fi
+step "traced test '$tag' over $TRANSPORT ($ENCODING, $STORAGE storage): server $SERVER_IP, $who$fio_note"
 
 step "1. clearing old trace files"
 on "$SERVER_IP" "rm -f $TRACE_DIR/rcp_*.bin" || exit 1
-on "$client" "rm -f $TRACE_DIR/rcp_*.bin" || exit 1
+on_clients "rm -f $TRACE_DIR/rcp_*.bin" || exit 1
 
 step "2. starting the server"
 if on "$SERVER_IP" "ss -ltnH 'sport = :$SERVER_PORT' | grep -q . || ss -lunH 'sport = :$SERVER_PORT' | grep -q ."; then
@@ -171,14 +217,18 @@ on "$SERVER_IP" "
 	echo '!! the server did not start listening in 5 minutes'; exit 1" || exit 1
 
 step "3. client: pull, attach, fio, detach"
-on "$client" "cd $REMOTE_DIR && git pull --ff-only" || exit 1
+on_clients "cd $REMOTE_DIR && git pull --ff-only" || exit 1
 step "3. client: build, start the bridge, attach the disk"
-on "$client" "cd $REMOTE_DIR && TRACE=1 TRANSPORT=$TRANSPORT ENCODING=$ENCODING scripts/client.sh prepare" || exit 1
-step "3. client: fio, 4 jobs x ${FIO_RUNTIME}s, should finish about $(date -d "+$((4 * FIO_RUNTIME + 5)) seconds" +%T)"
-on "$client" "cd $REMOTE_DIR && TRACE=1 RUN_TAG=$tag FIO_RUNTIME=$FIO_RUNTIME FIO_IODEPTH=$FIO_IODEPTH \
-	FIO_NORANDOMMAP=$FIO_NORANDOMMAP scripts/client.sh fio" || exit 1
+on_clients "cd $REMOTE_DIR && TRACE=1 SIZES=$SIZES TRANSPORT=$TRANSPORT ENCODING=$ENCODING scripts/client.sh prepare" || exit 1
+# fio starts on every client at the same whole second, a few seconds from now: each VM waits for it
+# by its own clock, and chrony keeps the VMs' clocks within a millisecond or so.
+start_at=$(( $(date +%s) + 5 ))
+step "3. client: fio, $fio_jobs job(s) x ${FIO_RUNTIME}s from $(date -d "@$start_at" +%T), should finish about $(date -d "@$((start_at + fio_jobs * FIO_RUNTIME + 5))" +%T)"
+on_clients "cd $REMOTE_DIR && while (( \$(date +%s) < $start_at )); do sleep 0.01; done
+	TRACE=1 RUN_TAG=$tag FIO_RUNTIME=$FIO_RUNTIME FIO_IODEPTH=$FIO_IODEPTH FIO_NORANDOMMAP=$FIO_NORANDOMMAP \
+	FIO_JOB=$FIO_JOB scripts/client.sh fio" || exit 1
 step "3. client: detach the disk and stop the bridge"
-on "$client" "cd $REMOTE_DIR && scripts/client.sh cleanup" || exit 1
+on_clients "cd $REMOTE_DIR && scripts/client.sh cleanup" || exit 1
 
 step "4. stopping the server"
 stop_server
@@ -187,7 +237,9 @@ trap - EXIT INT TERM
 
 step "5. copying the results here"
 status=0
-scripts/fetch_trace.sh "$tag" "$client" || status=1
+for ip in "${run_on[@]}"; do
+	scripts/fetch_trace.sh "$tag" "$ip" || status=1
+done
 scripts/fetch_trace.sh "$tag" "$SERVER_IP" || status=1
 
 step "6. report"

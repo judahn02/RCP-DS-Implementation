@@ -42,6 +42,8 @@ pub struct CallTrace {
     pub heartbeats: u16,
     pub pack_ns: u32,           // how long packing the call took (stubs.rs pack)
     pub unpack_ns: u32,         // how long unpacking the reply's results took (stubs.rs unpack)
+    pub call_bytes: u32,        // the packed call's size
+    pub reply_bytes: u32,       // the reply's size: the status byte + the packed results
 }
 
 impl Default for CallTrace {
@@ -56,6 +58,8 @@ impl Default for CallTrace {
             heartbeats: 0,
             pack_ns: 0,
             unpack_ns: 0,
+            call_bytes: 0,
+            reply_bytes: 0,
         }
     }
 }
@@ -118,7 +122,7 @@ impl RpcClient {
     }
 }
 
-// pack(params), and when tracing, how long that took in trace.pack_ns.
+// pack(params), and when tracing, how long that took in trace.pack_ns and the size in call_bytes.
 fn pack_traced(
     params: &[Param],
     trace: &mut Option<&mut CallTrace>,
@@ -129,10 +133,14 @@ fn pack_traced(
     let start = now_ns();
     let body = pack(params);
     t.pack_ns = ns_since(start);
+    if let Ok(body) = &body {
+        t.call_bytes = body.len() as u32;
+    }
     body
 }
 
-// unpack(bytes), and when tracing, how long that took in trace.unpack_ns. Called for every reply
+// unpack(bytes), and when tracing, how long that took in trace.unpack_ns, and the reply's size
+// (bytes are the packed results, after the status byte) in reply_bytes. Called for every reply
 // that has results, so the last one, the call's results, is the one that stays.
 fn unpack_traced(bytes: &[u8], trace: &mut Option<&mut CallTrace>) -> Option<Box<[Param]>> {
     let Some(t) = trace.as_deref_mut() else {
@@ -141,6 +149,7 @@ fn unpack_traced(bytes: &[u8], trace: &mut Option<&mut CallTrace>) -> Option<Box
     let start = now_ns();
     let params = unpack(bytes);
     t.unpack_ns = ns_since(start);
+    t.reply_bytes = 1 + bytes.len() as u32;
     params
 }
 

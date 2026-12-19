@@ -17,7 +17,7 @@
 //           since the bridge has no storage, and in files from before it was recorded, when the
 //           server always kept its data in memory)                              = 16 bytes
 //   Version 2 added the server's UNPACK_CALL and PACK_REPLY events and the bridge record's pack_ns
-//   and unpack_ns.
+//   and unpack_ns. Version 3 added the bridge record's call_bytes, reply_bytes and j_count.
 //   then blocks, one per write: record count u32, records dropped since the last block u32,
 //           then that many records.
 // scripts/trace_report.py reads these files.
@@ -30,7 +30,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAGIC: &[u8; 8] = b"RCPTRACE";
-const VERSION: u16 = 2;
+const VERSION: u16 = 3;
 // Buffers per process: one filling, one being written, two spare.
 const BUFFERS: usize = 4;
 const WRITE_INTERVAL: Duration = Duration::from_secs(1);
@@ -125,11 +125,18 @@ pub struct BridgeRecord {
     pub op: u8,     // the NBD command: 0 read, 1 write, 3 flush
     pub pack_ns: u32,   // how long packing the call took
     pub unpack_ns: u32, // how long unpacking the reply's results took
+    pub call_bytes: u32,  // the packed call's size, as sent (stubs.rs pack; the transport's framing not included)
+    pub reply_bytes: u32, // the reply's size, as received: the status byte + the packed results
+    // J bytes in the block: the data written, or the data a read returned. Only counted when the
+    // bridge runs with --sizes (NOT_COUNTED otherwise), after B6, so outside every metric.
+    pub j_count: u32,
 }
+
+pub const NOT_COUNTED: u32 = u32::MAX;
 
 impl Record for BridgeRecord {
     const KIND: u8 = 2;
-    const SIZE: usize = 96;
+    const SIZE: usize = 108;
     const CAPACITY: usize = 32 * 1024; // about 3 MiB per buffer
     fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.cookie.to_le_bytes());
@@ -144,6 +151,9 @@ impl Record for BridgeRecord {
         out.extend_from_slice(&[self.op, 0, 0, 0]);
         out.extend_from_slice(&self.pack_ns.to_le_bytes());
         out.extend_from_slice(&self.unpack_ns.to_le_bytes());
+        out.extend_from_slice(&self.call_bytes.to_le_bytes());
+        out.extend_from_slice(&self.reply_bytes.to_le_bytes());
+        out.extend_from_slice(&self.j_count.to_le_bytes());
     }
 }
 

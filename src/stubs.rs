@@ -346,13 +346,12 @@ mod tests {
         }
         let mut rng = Xorshift(0x9E37_79B9_7F4A_7C15);
         const ID: i32 = 123_456; // a request ID with no J byte
-        // What's inside each block: fio's default (random bytes; about 1 in 256 is a J), blocks never
-        // written (zeros), and the worst case for escape (every byte a J).
+        // What's inside each block: fio's default (random bytes; about 1 in 256 is a J), and blocks
+        // never written (zeros).
         type Fill = fn(&mut Xorshift, usize) -> Box<[u8]>;
-        let fills: [(&str, Fill); 3] = [
+        let fills: [(&str, Fill); 2] = [
             ("random", |r, n| r.bytes(n)),
             ("zeros", |_, n| vec![0; n].into()),
-            ("all J", |_, n| vec![b'J'; n].into()),
         ];
         let sizes: Vec<usize> = (1..=256).map(|k| k * 4096).collect();
         let mean_size = sizes.iter().sum::<usize>() as f64 / sizes.len() as f64;

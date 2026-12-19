@@ -89,6 +89,60 @@ matrix_multiply  ok        rpc     336.39 µs   local       0.55 µs
 ```
 
 Its clear there is space for optimization
+
+## Unit tests
+
+Rust keeps unit tests in the same file as the code they test, in a `#[cfg(test)] mod tests` block (usually at the bottom). They are compiled only by `cargo test`.
+
+| File | What the tests cover |
+|---|---|
+| [src/shared_state.rs](src/shared_state.rs) | The store (`data.txt`): writing and reading back, gaps reading as zeros, flush, reopening. Also the limits: a range may end exactly at 256 MiB but not past it, and refused requests leave the store and the file untouched. Each test runs against both storages (file and memory) through the `storage_tests!` macro |
+| [src/functions.rs](src/functions.rs) | `read` and `write` refuse negative offsets and lengths, and ranges past the store, before touching it |
+| [src/stubs.rs](src/stubs.rs) | Both wire formats: round trips, NaN bits, the reply's status byte, exact message overhead, and that neither format reads the other's messages |
+| [src/stubs/length.rs](src/stubs/length.rs) | The length format's exact bytes, exact buffer sizes, values over 4 GiB, and malformed messages |
+| [src/transport/tcp2.rs](src/transport/tcp2.rs) | tcp2: frames back to back, partial writes, a close inside a frame, oversized lengths, big frames over a real socket, the hello, and request ID blocks |
+| [src/transport/udp.rs](src/transport/udp.rs) | UDP: every message kind, malformed datagrams, the sliding window, acks for gaps and duplicates, resend timing, a whole message over a lossy network, and over localhost |
+
+Run all of them, or only those whose names contain some text:
+
+```bash
+cargo test --release
+```
+
+```bash
+cargo test --release shared_state
+```
+
+The storage, transport and format features change what is built, so run the tests under the builds you use, e.g. `cargo test --release --features tcp2,escape,memory`.
+
+Two tests are `#[ignore]`d because they print numbers instead of checking them. They time and size the two wire formats:
+
+```bash
+cargo test --release pack_timing -- --ignored --nocapture
+```
+
+```bash
+cargo test --release pack_size -- --ignored --nocapture
+```
+
+### Requests stay inside the store: checked with strace
+
+`scripts/bounds_strace.sh` shows that every read and write is checked against the store (256 MiB) before it reaches a system call. It runs on this machine and needs `strace`.
+
+```bash
+scripts/bounds_strace.sh tcp length
+```
+
+The transport and wire format are required. The server uses file storage: the memory version makes no system call per request.
+
+1. The script starts the server under `strace`.
+2. `client ... bounds` sends 14 reads and writes: inside the store, ending exactly at its end, one byte past it, negative, and 2 GiB long.
+3. The script checks two things:
+   - the server accepted exactly the requests inside the store;
+   - its `pread64`/`pwrite64` calls on `data.txt` are exactly one per accepted request that moves data, all inside `[0, 256 MiB)`.
+
+   A refused request must make no system call at all. It ends with `PASS` or `FAIL`, and keeps the raw `strace` record.
+
 ## Testing on the VMs (NBD + fio)
 
 The scripts in `scripts/` set up and run the NBD test: one server VM and any number of client VMs. Addresses, ports, paths and the jump host are in `scripts/config.sh`.
@@ -115,7 +169,7 @@ There are no defaults: every script that builds needs these, and stops with a me
 ### A traced test, from your own machine (the usual way)
 
 ```bash
-FIO_RUNTIME=90 scripts/run_traced_test.sh TAG TRANSPORT FORMAT STORAGE [norandommap]
+FIO_RUNTIME=90 scripts/run_traced_test.sh TAG TRANSPORT FORMAT STORAGE [norandommap] [sizes] [two-clients]
 ```
 
 | Argument | Required | Meaning |
@@ -125,7 +179,9 @@ FIO_RUNTIME=90 scripts/run_traced_test.sh TAG TRANSPORT FORMAT STORAGE [norandom
 | `length` or `escape` | yes | the wire format |
 | `memory` or `file` | yes | the server's storage |
 | `norandommap` | no | fio keeps the I/O sizes uniform from 4 KiB to 1 MiB (without it, small sizes dominate) |
-| `FIO_RUNTIME=…` in front | no | seconds per fio job, 4 jobs (`config.sh` has 30); `FIO_IODEPTH` likewise (16) |
+| `sizes` | no | compares the two wire formats' message sizes on the run's real data, as a table in the report and `trace_wire_sizes.png` (see below) |
+| `two-clients` | no | both client VMs run fio's 50/50 job (`randrw-50-50`) against the server at the same time; only that job runs (see below) |
+| `FIO_RUNTIME=…` in front | no | seconds per fio job, 4 jobs, or 1 with `two-clients` (`config.sh` has 30); `FIO_IODEPTH` likewise (16) |
 
 The arguments can come in any order. For example:
 
@@ -139,6 +195,18 @@ To run several in a row, join them with `;` (or `&&` to stop at the first failur
 
 ```bash
 FIO_RUNTIME=90 scripts/run_traced_test.sh tcp2-mem1 tcp2 length memory norandommap; FIO_RUNTIME=90 scripts/run_traced_test.sh tcp2-file1 tcp2 length file norandommap
+```
+
+With `two-clients`, the first two VMs in `CLIENT_IPS` each build and attach their own bridge, then start fio's 50/50 job at the same second (each waits for it by its own chrony-synced clock). Both bridges' traces are fetched. `trace_stacked.png` then has the usual 50/50 figure once per client, side by side on the same scale, and the per-job means table splits by client to match. The report also adds a per-client table: requests, reads, writes, NBD errors sent back, mean and p99 latency, MiB moved, and how long the clients were active at the same time. Both clients share the server's one 256 MiB disk, so their writes may overlap. The server runs each request whole, under the store's lock, so where two writes overlap the later one wins; a read never sees part of a write. For example:
+
+```bash
+FIO_RUNTIME=90 scripts/run_traced_test.sh both1 tcp length file norandommap two-clients
+```
+
+With `sizes`, the bridge also counts the `J` bytes in every block it sends or receives, after the request's last timestamp so no metric changes. From that, the report works out each read's and write's call and reply in **both** wire formats, whichever one the run used. It checks its numbers for the run's own format against the sizes actually sent (every traced run records those), and prints a table of the mean sizes, also saved as `traces/TAG/trace_wire_sizes.png`. For example:
+
+```bash
+FIO_RUNTIME=90 scripts/run_traced_test.sh store-mem1 tcp2 length memory norandommap sizes
 ```
 
 To print a run's report again later: `python3 scripts/trace_report.py traces/TAG/ fio_results/TAG/`. What the report and plots show: [testing.md](testing.md) and [trace_points.md](trace_points.md).

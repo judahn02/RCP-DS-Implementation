@@ -109,6 +109,59 @@ mod tests {
                     assert_eq!(state.data_size(), 0);
                 }
 
+                // The store is [0, MAX_DATA_SIZE): a range may end exactly at the limit, not past it.
+                #[test]
+                fn reads_may_end_at_the_limit_not_past_it() {
+                    let dir = temp("edge");
+                    let state = State::open(&dir.0).unwrap();
+                    assert_eq!(state.read_data(MAX_DATA_SIZE - 2, 2).as_deref(), Some(&[0u8, 0][..]));
+                    assert_eq!(state.read_data(MAX_DATA_SIZE, 0).as_deref(), Some(&[][..]));
+                    assert_eq!(state.read_data(MAX_DATA_SIZE - 1, 2), None);
+                    assert_eq!(state.read_data(MAX_DATA_SIZE, 1), None);
+                }
+
+                // An empty write is still checked against the limit, but changes nothing: the data
+                // doesn't grow, and nothing is waiting for a flush.
+                #[test]
+                fn empty_writes_change_nothing() {
+                    let dir = temp("empty");
+                    let state = State::open(&dir.0).unwrap();
+                    assert_eq!(state.write_data(1000, &[]), Some(0));
+                    assert_eq!(state.write_data(MAX_DATA_SIZE, &[]), Some(0));
+                    assert_eq!(state.write_data(MAX_DATA_SIZE + 1, &[]), None);
+                    assert_eq!(state.data_size(), 0);
+                    assert!(!state.needs_flush());
+                    assert_eq!(state.read_data(0, 10).as_deref(), Some(&[0u8; 10][..]));
+                }
+
+                // A request outside the store is refused before anything happens: the data, its size,
+                // the flush flag and the file on disk all stay as they were. (0, usize::MAX) would ask
+                // for an impossible buffer: it can only pass because the check comes before allocating.
+                #[test]
+                fn refused_requests_leave_the_store_alone() {
+                    let dir = temp("refused");
+                    let state = State::open(&dir.0).unwrap();
+                    state.write_data(0, b"hello").unwrap();
+                    state.flush_to_disk().unwrap();
+                    let outside = [
+                        (MAX_DATA_SIZE - 1, 2),
+                        (MAX_DATA_SIZE, 1),
+                        (usize::MAX, 1),
+                        (0, usize::MAX),
+                        (1, usize::MAX), // offset + length overflows
+                    ];
+                    for (offset, length) in outside {
+                        assert_eq!(state.read_data(offset, length), None, "read({offset}, {length})");
+                    }
+                    for (offset, length) in &outside[..3] {
+                        assert_eq!(state.write_data(*offset, &vec![9u8; *length]), None, "write({offset}, {length})");
+                    }
+                    assert_eq!(state.data_size(), 5);
+                    assert!(!state.needs_flush());
+                    assert_eq!(&*state.read_data(0, 5).unwrap(), b"hello");
+                    assert_eq!(fs::read(dir.0.join(DATA_PATH)).unwrap(), b"hello");
+                }
+
                 #[test]
                 fn flush_clears_dirty_and_keeps_the_data() {
                     let dir = temp("flush");
@@ -132,4 +185,17 @@ mod tests {
 
     storage_tests!(file, super::super::file::SharedState);
     storage_tests!(memory, super::super::memory::SharedState);
+
+    // A write that ends exactly at the limit, in the file version only: the memory version would hold
+    // all 256 MiB in memory. The file stays sparse, so the test uses almost no disk.
+    #[test]
+    fn file_write_may_end_at_the_limit_not_past_it() {
+        let dir = TempDir::new("file_write_at_limit");
+        let state = super::file::SharedState::open(&dir.0).unwrap();
+        assert_eq!(state.write_data(MAX_DATA_SIZE - 4, &[1, 2, 3, 4]), Some(4));
+        assert_eq!(state.data_size(), MAX_DATA_SIZE);
+        assert_eq!(&*state.read_data(MAX_DATA_SIZE - 4, 4).unwrap(), &[1, 2, 3, 4]);
+        assert_eq!(state.write_data(MAX_DATA_SIZE - 3, &[1, 2, 3, 4]), None);
+        assert_eq!(fs::metadata(dir.0.join(DATA_PATH)).unwrap().len(), MAX_DATA_SIZE as u64);
+    }
 }

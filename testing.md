@@ -28,7 +28,7 @@ All use `direct=1` (skips the client's page cache), queue depth 16 and 30 s per 
 | Per-I/O latency log | Finds when and how often the ~110 ms stalls happen | `--write_lat_log=<name> --log_avg_msec=0` | – |
 | Data check (`verify`) | Catches wrong data, not just slow data | `verify=crc32c` on a write job | – |
 | Skewed positions (zipf) | Some positions much more popular than others, like real workloads | `random_distribution=zipf:1.0` | – |
-| Two clients at once | Shows how the server copes with more than one client | `scripts/run_clients.sh` with both client VMs | – |
+| Two clients at once | Shows how the server copes with more than one client | `scripts/run_traced_test.sh TAG ... two-clients`: both client VMs run the 50/50 job at the same time, traced (see [readme.md](readme.md)) | – |
 | TCP vs UDP | Shows what the UDP switch changes | Same jobs before and after; overlay the latency CDFs | – |
 
 ## Request timeline tracing
@@ -69,7 +69,7 @@ Check with `chronyc sources` (the `PHC0` line should be marked `*`) and `chronyc
 Through the jump host (`JUMP_HOST` and `SSH_KEY` in `scripts/config.sh`), with the server and one client, one command does all of it:
 
 ```bash
-FIO_RUNTIME=120 scripts/run_traced_test.sh <tag> <tcp|udp|tcp2> <length|escape> [norandommap]
+FIO_RUNTIME=120 scripts/run_traced_test.sh <tag> <tcp|udp|tcp2> <length|escape> <memory|file> [norandommap] [sizes]
 ```
 
 It does the following:
@@ -80,7 +80,7 @@ It does the following:
 5. Copies everything to `traces/<tag>/` and `fio_results/<tag>/` (with `scripts/fetch_trace.sh`).
 6. Prints the report.
 
-The tag, the transport, the wire format and the server's storage (`memory` or `file`) are all required, in any order, and a tag that's already used is refused (see [readme.md](readme.md)). For example, `FIO_RUNTIME=90 scripts/run_traced_test.sh udp1 udp length file norandommap`. `norandommap` runs fio with `norandommap=1`. fio then stops shortening I/Os that overlap blocks already used in a pass, so the sizes stay uniform from 4 KiB to 1 MiB. Without it, small sizes dominate. The server must not already be running. A run makes about 325 bytes of trace and fio logs per request, about 4 MB per minute at the first run's 214 requests/s.
+The tag, the transport, the wire format and the server's storage (`memory` or `file`) are all required, in any order, and a tag that's already used is refused (see [readme.md](readme.md)). For example, `FIO_RUNTIME=90 scripts/run_traced_test.sh udp1 udp length file norandommap`. `norandommap` runs fio with `norandommap=1`. fio then stops shortening I/Os that overlap blocks already used in a pass, so the sizes stay uniform from 4 KiB to 1 MiB. Without it, small sizes dominate. `sizes` adds the message sizes in both wire formats to the report as a table, also saved as `trace_wire_sizes.png` (see the docstring of `scripts/trace_report.py`). The server must not already be running. A run makes about 325 bytes of trace and fio logs per request, about 4 MB per minute at the first run's 214 requests/s.
 
 Without the jump host, step by step:
 

@@ -52,6 +52,18 @@ so the same thing under every transport:
 For older traces it prints the trips as they are, with what's inside them.
 Saves trace_pack_size.png too (version 2): the pack total against the NBD request's size, in
 64 KiB intervals, for reads and writes.
+
+Message sizes (version 3, with the bridge's --sizes: run_traced_test.sh's sizes argument): every
+version 3 run records the size of each call and reply as sent; with --sizes the bridge also counts
+the J bytes in each block. From the block's size and its J count, the report works out what each
+read's and write's call and reply take in both wire formats, on this run's real data:
+  length: 5 bytes per value (a type byte and a 4-byte length) + the values
+  escape: per value its type name and J[ (i32: 5 bytes, u8[]: 6), J] between values, the values,
+          and one more byte per J inside them
+(+ 1 status byte per reply). It checks its numbers for this run's own format against the sizes
+actually sent, and prints a table for the two messages that carry the block (a write's call, a
+read's reply): the extra bytes each format adds as a share of the data, and how many bytes smaller
+length is. Also saved as trace_wire_sizes.png.
 """
 import argparse
 import csv
@@ -73,13 +85,19 @@ BRIDGE_FIELDS = [
     ("cookie", "<u8"), ("offset", "<u8"), ("b", "<u8", (7,)), ("req_id", "<i4"),
     ("length", "<u4"), ("heartbeats", "<u2"), ("error", "<u2"), ("op", "u1"), ("pad", "V3"),
 ]
-# Version 2 added the bridge's pack and unpack times (and the server's UNPACK_CALL and PACK_REPLY).
+# Version 2 added the bridge's pack and unpack times (and the server's UNPACK_CALL and PACK_REPLY);
+# version 3 the bridge's message sizes and J counts.
+PACK_FIELDS = [("pack_ns", "<u4"), ("unpack_ns", "<u4")]
+SIZE_FIELDS = [("call_bytes", "<u4"), ("reply_bytes", "<u4"), ("j_count", "<u4")]
 DTYPES = {
     (SERVER_KIND, 1): SERVER_DTYPE,
     (SERVER_KIND, 2): SERVER_DTYPE,
+    (SERVER_KIND, 3): SERVER_DTYPE,
     (BRIDGE_KIND, 1): np.dtype(BRIDGE_FIELDS),
-    (BRIDGE_KIND, 2): np.dtype(BRIDGE_FIELDS + [("pack_ns", "<u4"), ("unpack_ns", "<u4")]),
+    (BRIDGE_KIND, 2): np.dtype(BRIDGE_FIELDS + PACK_FIELDS),
+    (BRIDGE_KIND, 3): np.dtype(BRIDGE_FIELDS + PACK_FIELDS + SIZE_FIELDS),
 }
+NOT_COUNTED = 0xFFFF_FFFF  # j_count when the bridge ran without --sizes
 # The encode/decode build (commit de836cc, reverted; traced6 is from it) also wrote version 2 bridge
 # files, but with C0 and C1 (call_traced's start and end) after B0..B6 instead of the pack times.
 # In that build TCP and UDP packed the call before B1 and unpacked the reply after B5, like TCP2.
@@ -315,7 +333,130 @@ def join(bridge, client, server):
         t["server pack"] = np.array([times[PACK_REPLY].get(r, 0) for r in ids], dtype=np.int64)
         t["bridge unpack"] = rows["unpack_ns"].astype(np.int64)
         t["pack total"] = sum(t[p] for p in PACK_PARTS)
+    if "j_count" in rows.dtype.names:
+        t["call bytes"] = rows["call_bytes"].astype(np.int64)
+        t["reply bytes"] = rows["reply_bytes"].astype(np.int64)
+        t["j count"] = rows["j_count"].astype(np.int64)
     return t
+
+
+# ---- Message sizes in both wire formats (version 3 with --sizes) ----
+
+TAG_I32, TAG_U8S = len("i32"), len("u8[]")  # the escape format's type names
+
+
+def j_in_i32(x):
+    """How many of each i32's 4 bytes are J (0x4A)."""
+    x = np.asarray(x, dtype=np.int64) & 0xFFFF_FFFF
+    return sum(((x >> s) & 0xFF) == 0x4A for s in (0, 8, 16, 24)).astype(np.int64)
+
+
+def packed_sizes(values):
+    """values: one (type name length, byte count, J count) per parameter, each an array over the
+    requests. Returns (value bytes, escape size, length size) per request (stubs/escape.rs and
+    stubs/length.rs)."""
+    raw = sum(v[1] for v in values)
+    escape = sum(tag + 2 + n + j for tag, n, j in values) + 2 * (len(values) - 1)
+    length = sum(5 + n for _, n, _ in values)
+    return raw, escape, length
+
+
+def wire_sizes(t, transport):
+    """For each traced read and write that succeeded and has a J count: its call and reply sizes
+    in both formats. Returns {(op, "call" or "reply"): dict(mask, block, values, escape, length,
+    sent)}, sizes in bytes per request; or None if the J bytes weren't counted (no --sizes)."""
+    if "j count" not in t:
+        return None
+    usable = (t["error"] == 0) & (t["j count"] != NOT_COUNTED)
+    out = {}
+    for op in (0, 1):
+        mask = usable & (t["op"] == op)
+        if not mask.any():
+            continue
+        n, j = t["length"][mask], t["j count"][mask]
+        offset = t["offset"][mask]
+        name = b"read" if op == 0 else b"write"
+        # The call: [name, request ID (TCP and UDP), offset, length (read) or data (write)].
+        call = [(TAG_U8S, np.full_like(n, len(name)), 0)]
+        if transport != "TCP2":
+            call.append((TAG_I32, 4, j_in_i32(t["req_id"][mask])))
+        call.append((TAG_I32, 4, j_in_i32(offset)))
+        call.append((TAG_I32, 4, j_in_i32(n)) if op == 0 else (TAG_U8S, n, j))
+        # The reply: a status byte, then [the data] (read) or [bytes written] (write).
+        reply = [(TAG_U8S, n, j)] if op == 0 else [(TAG_I32, 4, j_in_i32(n))]
+        for trip, values, sent, status in (("call", call, t["call bytes"][mask], 0),
+                                           ("reply", reply, t["reply bytes"][mask], 1)):
+            raw, escape, length = (np.broadcast_to(x, n.shape) + status for x in packed_sizes(values))
+            out[(op, trip)] = dict(mask=mask, block=n, values=raw, escape=escape, length=length, sent=sent)
+    return out
+
+
+SIZE_COLUMNS = ["Message", "Escape (old) extra", "Length (new) extra", "New is smaller by"]
+
+
+def size_table(sizes, encoding):
+    """The size table: for the two messages that carry the block (a write's call, a read's reply),
+    the mean extra bytes each format adds beyond the values, as a share of them, and how many bytes
+    smaller length is. Returns (rows of strings, a summary line per row's message, the check line)."""
+    rows, summary, mismatched = [], [], 0
+    for op, trip in ((1, "call"), (0, "reply")):
+        if (op, trip) not in sizes:
+            continue
+        r = sizes[(op, trip)]
+        v, e, l = r["values"].mean(), r["escape"].mean(), r["length"].mean()
+        rows.append([f"{OPS[op]} {trip}", f"{(e - v) / v * 100:.3f}%", f"{(l - v) / v * 100:.3f}%",
+                     f"{e - l:,.0f} B"])
+        summary.append(f"{len(r['block']):,} {OPS[op]}s, mean block {r['block'].mean() / 1024:.0f} KiB")
+        # Every message of these two kinds, and the small ones, must match this run's own format.
+        mismatched += int((r["sent"] != r[encoding]).sum())
+    for key in ((0, "call"), (1, "reply")):
+        if key in sizes:
+            mismatched += int((sizes[key]["sent"] != sizes[key][encoding]).sum())
+    if mismatched:
+        check = (f"!! {mismatched} messages differ from the {encoding} sizes worked out here: "
+                 f"don't trust the other format's numbers")
+    else:
+        check = f"check: every message this run sent matches the {encoding} size worked out here"
+    return rows, summary, check
+
+
+def print_wire_sizes(sizes, encoding):
+    """The size table, printed (also saved as trace_wire_sizes.png)."""
+    rows, summary, check = size_table(sizes, encoding)
+    print(f"\nmessage sizes in both wire formats, on this run's data ({'; '.join(summary)}; "
+          f"trace_wire_sizes.png)")
+    widths = [max(len(c), *(len(r[i]) for r in rows)) + 2 for i, c in enumerate(SIZE_COLUMNS)]
+    for r in [SIZE_COLUMNS] + rows:
+        print("  " + r[0].ljust(widths[0]) + "".join(x.rjust(w) for x, w in zip(r[1:], widths[1:])))
+    print(f"  extra: bytes beyond the data itself, as a share of it")
+    print(f"  {check}")
+
+
+def plot_size_table(plt, sizes, encoding, out_dir, label):
+    """The size table as an image: trace_wire_sizes.png."""
+    rows, summary, check = size_table(sizes, encoding)
+    fig, ax = plt.subplots(figsize=(8, 0.4 * len(rows) + 1.6))
+    ax.set_axis_off()
+    table = ax.table(cellText=rows, colLabels=SIZE_COLUMNS, loc="upper center", cellLoc="right",
+                     colLoc="center", bbox=[0, 0.3, 1, 0.7])
+    table.auto_set_font_size(False)
+    table.set_fontsize(10)
+    for (r, c), cell in table.get_celld().items():
+        cell.set_edgecolor("#cccccc")
+        if r == 0:
+            cell.set_facecolor("#eeeeee")
+            cell.set_text_props(weight="bold")
+        elif c == 0:
+            cell.set_text_props(ha="left")
+    ax.text(0, 0.12, f"extra: bytes beyond the data itself, as a share of it\n{check}",
+            transform=ax.transAxes, fontsize=9, va="center",
+            color="#b00000" if check.startswith("!!") else "black")
+    ax.set_title(f"Message sizes in both wire formats ({label})\n{'; '.join(summary)}", fontsize=11)
+    fig.tight_layout()
+    path = out_dir / "trace_wire_sizes.png"
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return path
 
 
 def trips(t, transport, encode_decode=False):
@@ -451,23 +592,35 @@ def plot_pack_size(plt, t, out_dir, transport):
 def plot_stacked(plt, t, out_dir, clients, bounds, sigmas, jobs, legend, label):
     """Mean time in each of metrics 1-5, stacked. With fio logs, one panel per fio job, showing
     the operations that job made (randrw-50-50: a read and a write column; randwrite-flush: a write
-    and a flush column). Without fio logs, one panel per operation. Every panel has the same scale,
-    0-6 ms, so panels and runs can be compared by eye.
+    and a flush column). Without fio logs, one panel per operation. With several clients
+    (run_traced_test.sh two-clients), each of those panels once per client, side by side, so the
+    clients' figures can be compared. Every panel has the same scale, 0-6 ms, so panels and runs can
+    be compared by eye.
     A bar taller than that is cut off at the top, with its real height written on it.
     The legend notes each client's clock bound (bounds/sigmas in ns, None when unknown), which
     applies to metrics 1 and 4, the two that use both VMs' clocks. legend: the LEGEND entry to use;
     label: the run's transport, wire format and storage, for the title."""
     panels = []  # (title, [(op, mask)])
+    # Whose requests each panel shows: everyone's, or with several clients, one client's per panel.
+    if len(clients) > 1:
+        whose = [(f"\n{name}", t["client"] == n) for n, name in enumerate(clients)]
+    else:
+        whose = [("", np.ones(len(t["op"]), dtype=bool))]
     if jobs:
         for i, job in enumerate(jobs):
-            in_job = t["job"] == i
-            # Leave out an operation the job barely made (e.g. a stray read at a job boundary).
-            cols = [(op, in_job & (t["op"] == op)) for op in (0, 1, 3)]
-            cols = [(op, m) for op, m in cols if m.sum() >= max(1, 0.01 * in_job.sum())]
-            if cols:
-                panels.append((job["name"], cols))
+            for suffix, mine in whose:
+                in_job = (t["job"] == i) & mine
+                # Leave out an operation the job barely made (e.g. a stray read at a job boundary).
+                cols = [(op, in_job & (t["op"] == op)) for op in (0, 1, 3)]
+                cols = [(op, m) for op, m in cols if m.sum() >= max(1, 0.01 * in_job.sum())]
+                if cols:
+                    panels.append((job["name"] + suffix, cols))
     else:
-        panels = [(OPS[op], [(op, t["op"] == op)]) for op in (0, 1, 3) if (t["op"] == op).any()]
+        for op in (0, 1, 3):
+            for suffix, mine in whose:
+                mask = (t["op"] == op) & mine
+                if mask.any():
+                    panels.append((OPS[op] + suffix, [(op, mask)]))
     if not panels:
         return None
 
@@ -535,7 +688,8 @@ def dump(path):
         for r in records:
             w.writerow([r["req_id"], r["kind"], r["t"]])
     else:
-        packs = ["pack_ns", "unpack_ns"] if "pack_ns" in records.dtype.names else []
+        packs = [f for f in ("pack_ns", "unpack_ns", "call_bytes", "reply_bytes", "j_count")
+                 if f in records.dtype.names]
         w.writerow(["cookie", "op", "offset", "length", "req_id", "heartbeats", "error"]
                    + [f"B{i}" for i in range(7)] + packs)
         for r in records:
@@ -573,7 +727,7 @@ def main():
             server_dirs.append(p.parent)
         else:
             if bridges and records.dtype != bridges[0].dtype:
-                sys.exit("these bridge traces come from builds before and after trace version 2: "
+                sys.exit("these bridge traces come from builds with different trace versions: "
                          "report on one run at a time")
             bridges.append(records)
             bridge_dirs.append(p.parent)
@@ -658,16 +812,45 @@ def main():
             for part in PACK_PARTS:
                 print(stats_line(f" {part}", t[part][mask]))
 
+    # Several clients at once (run_traced_test.sh two-clients): each one's share, and how long they
+    # ran together. Errors are the NBD errors the bridge sent back to its kernel.
+    if len(clients) > 1:
+        print(f"\nper client (times in us)")
+        print(f"  {'client':<16}{'requests':>9}{'reads':>8}{'writes':>8}{'flushes':>9}{'errors':>8}"
+              f"{'mean total':>12}{'p99 total':>11}{'MiB moved':>11}")
+        spans = []
+        for n, name in enumerate(clients):
+            m = t["client"] == n
+            if not m.any():
+                print(f"  {name:<16}{0:>9}")
+                continue
+            ops = t["op"][m]
+            spans.append((t["B0"][m].min(), t["B6"][m].max()))
+            print(f"  {name:<16}{int(m.sum()):>9}{int((ops == 0).sum()):>8}{int((ops == 1).sum()):>8}"
+                  f"{int((ops == 3).sum()):>9}{int((t['error'][m] != 0).sum()):>8}"
+                  f"{t['total'][m].mean() / 1000:>12.1f}{pct(t['total'][m], 99) / 1000:>11.1f}"
+                  f"{t['length'][m].sum() / 2**20:>11.0f}")
+        if len(spans) > 1:
+            together = (min(e for _, e in spans) - max(s for s, _ in spans)) / 1e9
+            longest = max(e - s for s, e in spans) / 1e9
+            print(f"  all clients active at once for {max(together, 0):.1f} s of the longest client's {longest:.1f} s")
+
     # Means per fio job: the numbers in the plot.
     if jobs:
         print(f"\nmeans per fio job (us; the plot's numbers)")
-        print(f"  {'job':<16}{'op':<7}{'n':>7}" + "".join(f"{m:>11}" for m in METRICS + ["total"]))
+        # With several clients, one set of rows per client, as the plot has one panel per client.
+        whose = [(name, t["client"] == c) for c, name in enumerate(clients)] if len(clients) > 1 \
+            else [("", np.ones(len(t["op"]), dtype=bool))]
+        width = max(len(name) for name, _ in whose) + 2 if len(clients) > 1 else 0
+        print(f"  {'job':<16}{'client' if width else '':<{width}}{'op':<7}{'n':>7}"
+              + "".join(f"{m:>11}" for m in METRICS + ["total"]))
         for i, job in enumerate(jobs):
-            for op in (0, 1, 3):
-                mask = (t["job"] == i) & (t["op"] == op)
-                if mask.any():
-                    print(f"  {job['name']:<16}{OPS[op]:<7}{int(mask.sum()):>7}"
-                          + "".join(f"{t[m][mask].mean() / 1000:>11.1f}" for m in METRICS + ["total"]))
+            for name, mine in whose:
+                for op in (0, 1, 3):
+                    mask = (t["job"] == i) & (t["op"] == op) & mine
+                    if mask.any():
+                        print(f"  {job['name']:<16}{name:<{width}}{OPS[op]:<7}{int(mask.sum()):>7}"
+                              + "".join(f"{t[m][mask].mean() / 1000:>11.1f}" for m in METRICS + ["total"]))
         outside = int((t["job"] < 0).sum())
         if outside:
             print(f"  ({outside} requests fell outside every job's time window)")
@@ -695,6 +878,14 @@ def main():
             for b, n, *values in size_rows(t, op, t["pack total"]):
                 lo, hi = b * BIN // 1024, (b + 1) * BIN // 1024
                 print(f"  {OPS[op]:<7}{f'{lo}-{hi}':<14}{n:>7}" + "".join(f"{v / 1000:>10.1f}" for v in values))
+
+    # Message sizes in both formats (version 3, with --sizes).
+    sizes = wire_sizes(t, transport)
+    if sizes:
+        print_wire_sizes(sizes, encoding)
+    elif "j count" in t:
+        print("\n(message sizes: the bridge ran without --sizes, so there are no J counts to compare "
+              "the formats with; run_traced_test.sh's sizes argument turns it on)")
 
     # Clock bounds from chrony. A bridge's error and the server's add up in metrics 1 and 4.
     server_clock = [c for c in map(read_chrony, dict.fromkeys(server_dirs)) if c]
@@ -795,6 +986,8 @@ def main():
             path = plot_pack_size(plt, t, out_dir, label)
             if path:
                 saved.append(path)
+        if sizes:
+            saved.append(plot_size_table(plt, sizes, encoding, out_dir, label))
     if args.csv:
         path = out_dir / "trace_joined.csv"
         cols = ["req_id", "client", "job", "op", "offset", "length", "heartbeats", "error"] + [f"B{i}" for i in range(7)] \

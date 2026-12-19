@@ -39,6 +39,9 @@ prepare() {
 	local args=(nbd "$SERVER_IP" "$SERVER_PORT" "$NBD_PORT")
 	if [[ "$TRACE" == 1 ]]; then
 		args+=(--trace "$TRACE_DIR/rcp_bridge_$(hostname)_$(date +%Y%m%d-%H%M%S).bin")
+		if [[ "$SIZES" == 1 ]]; then
+			args+=(--sizes)
+		fi
 	fi
 	echo "starting the bridge to $SERVER_IP:$SERVER_PORT (log: $bridge_log)"
 	setsid nohup ./target/release/rcp_implementation "${args[@]}" \
@@ -91,11 +94,16 @@ run_fio() {
 		sed "/^\[global\]/a ${lines%\\n}" "$scripts_dir/nbd.fio" > "$job"
 	fi
 
-	local note=""
+	local note="" jobs="4 jobs" only=()
 	[[ "$FIO_NORANDOMMAP" == 1 ]] && note=", norandommap"
-	echo "running fio on $NBD_DEV: 4 jobs x ${FIO_RUNTIME}s, queue depth $FIO_IODEPTH$note"
+	# FIO_JOB (see config.sh): run only that job of nbd.fio.
+	if [[ -n "$FIO_JOB" ]]; then
+		jobs="the $FIO_JOB job"
+		only=(--section="$FIO_JOB")
+	fi
+	echo "running fio on $NBD_DEV: $jobs x ${FIO_RUNTIME}s, queue depth $FIO_IODEPTH$note"
 	NBD_DEV="$NBD_DEV" FIO_RUNTIME="$FIO_RUNTIME" FIO_IODEPTH="$FIO_IODEPTH" \
-		fio --output-format=json --output="$out" "$job"
+		fio --output-format=json --output="$out" "${only[@]}" "$job"
 	[[ "$job" != "$scripts_dir/nbd.fio" ]] && rm -f "$job"
 	echo "fio results: $out"
 	python3 "$scripts_dir/fio_summary.py" "$out"
