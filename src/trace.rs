@@ -11,7 +11,9 @@
 //
 // File format (all numbers little-endian):
 //   header: "RCPTRACE" (8 bytes), version u16, kind u8 (1 = server, 2 = bridge),
-//           transport u8 (0 = TCP, 1 = UDP, 2 = tcp2), record size u16, 0 u16   = 16 bytes
+//           transport u8 (0 = TCP, 1 = UDP, 2 = tcp2), record size u16,
+//           encoding u8 (0 = escape, 1 = length; 0 in files from before it was recorded), 0 u8
+//                                                                              = 16 bytes
 //   Version 2 added the server's UNPACK_CALL and PACK_REPLY events and the bridge record's pack_ns
 //   and unpack_ns.
 //   then blocks, one per write: record count u32, records dropped since the last block u32,
@@ -167,7 +169,7 @@ impl<R: Record> Tracer<R> {
         header.extend_from_slice(&VERSION.to_le_bytes());
         header.extend_from_slice(&[R::KIND, TRANSPORT]);
         header.extend_from_slice(&(R::SIZE as u16).to_le_bytes());
-        header.extend_from_slice(&0u16.to_le_bytes());
+        header.extend_from_slice(&[crate::stubs::ENCODING, 0]);
         file.write_all(&header)?;
 
         let mut free: Vec<Vec<R>> = (0..BUFFERS).map(|_| Vec::with_capacity(R::CAPACITY)).collect();

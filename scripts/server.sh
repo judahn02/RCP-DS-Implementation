@@ -2,7 +2,8 @@
 # Run on the server VM: pull the latest code, build it, and start the RPC server in the foreground.
 # Stop it with Ctrl-C. Its data.txt / metadata.txt are kept in the project folder.
 # With TRACE=1 (see config.sh), it also records a request trace in TRACE_DIR.
-# TRANSPORT=udp or TRANSPORT=tcp2 (see config.sh) builds and runs that server instead of the TCP one.
+# TRANSPORT=udp or TRANSPORT=tcp2 (see config.sh) builds and runs that server instead of the TCP one,
+# and ENCODING=escape builds it with the first wire format.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -16,7 +17,7 @@ if [[ -z "${RCP_PULLED:-}" ]]; then
 fi
 source scripts/config.sh
 
-echo "building the server with TRANSPORT=$TRANSPORT"
+echo "building the server with TRANSPORT=$TRANSPORT ENCODING=$ENCODING"
 cargo build --release "${CARGO_FEATURES[@]}"
 args=(server "$SERVER_PORT")
 if [[ "$TRACE" == 1 ]]; then

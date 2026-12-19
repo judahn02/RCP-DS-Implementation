@@ -58,7 +58,7 @@ impl Link {
     ) -> Result<Box<[Param]>, RpcError> {
         let mut request = vec![Param::U8s(name.as_bytes().into())];
         request.extend(args);
-        let body = pack_traced(&request, &mut trace);
+        let body = pack_traced(&request, &mut trace)?;
 
         // Only a connection that was working when the call started is worth a second try: if
         // there was none, this attempt has just failed to connect, and so would the next.

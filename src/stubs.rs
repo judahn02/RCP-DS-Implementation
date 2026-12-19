@@ -1,21 +1,22 @@
 // Packs RPC parameters into bytes and back, standard library only.
 //
-// Message format, with J as the escape byte:
-//   JJ          -> a literal J byte
-//   J[          -> ends a type tag; the parameter's data follows
-//   J]          -> starts the next parameter
+// Two wire formats, picked at build time like the transport (see transport.rs):
+//   length (default): each parameter is a type byte, a 4-byte length, then its data
+//                     (src/stubs/length.rs)
+//   escape (--features escape): the first format, with J as an escape byte (src/stubs/escape.rs)
+// Both ends must be built with the same one. Both are compiled for the tests.
 //
-//   i32J[<data>J]f64[]J[<data>...
-//
-// Numbers are sent big-endian. Arrays are 1-D: their elements are back to back,
-// so the length comes from the size of the data.
-// Text (protocol type "char") is sent as UTF-8 bytes, so a char may take 1 to 4 bytes.
+// In both, numbers are sent big-endian, arrays are 1-D with their elements back to back, and text
+// (protocol type "char") is sent as UTF-8 bytes, so a char may take 1 to 4 bytes.
 
-
-// This will have dedicated converting and expectation of structure, for now its inspired by
-// pickling and escape keys. 
-
-const ESC: u8 = b'J';
+#[cfg(any(feature = "escape", test))]
+mod escape;
+#[cfg(any(not(feature = "escape"), test))]
+mod length;
+#[cfg(feature = "escape")]
+use escape as format;
+#[cfg(not(feature = "escape"))]
+use length as format;
 
 #[derive(Debug, PartialEq)]
 pub enum Param {
@@ -27,95 +28,30 @@ pub enum Param {
     Chars(Box<str>),
 }
 
-impl Param {
-    fn tag(&self) -> &'static [u8] {
-        match self {
-            Param::I32(_) => b"i32",
-            Param::U8s(_) => b"u8[]",
-            Param::I32s(_) => b"i32[]",
-            Param::F64s(_) => b"f64[]",
-            Param::Chars(_) => b"char[]",
-        }
-    }
-}
+// pack's error: a parameter is too big for the format. The length format's lengths are 4 bytes,
+// so a parameter's data can be at most 4 GiB - 1 (the transports cap a whole message at 64 MiB).
+#[derive(Debug)]
+pub struct PackError;
 
-// Writes bytes to out, doubling every J.
-fn push_escaped(out: &mut Vec<u8>, bytes: &[u8]) {
-    for &b in bytes {
-        if b == ESC {
-            out.push(ESC);
-        }
-        out.push(b);
-    }
-}
+// Which format this build uses, for the trace file header: 0 = escape, 1 = length.
+pub const ENCODING: u8 = if cfg!(feature = "escape") { 0 } else { 1 };
 
-pub fn pack(params: &[Param]) -> Box<[u8]> {
+pub fn pack(params: &[Param]) -> Result<Box<[u8]>, PackError> {
     let mut out = Vec::new();
-    for (i, param) in params.iter().enumerate() {
-        if i > 0 {
-            out.extend_from_slice(b"J]");
-        }
-        push_escaped(&mut out, param.tag());
-        out.extend_from_slice(b"J[");
-        match param {
-            Param::I32(v) => push_escaped(&mut out, &v.to_be_bytes()),
-            Param::U8s(v) => push_escaped(&mut out, v),
-            Param::I32s(v) => v.iter().for_each(|x| push_escaped(&mut out, &x.to_be_bytes())),
-            Param::F64s(v) => v.iter().for_each(|x| push_escaped(&mut out, &x.to_be_bytes())),
-            Param::Chars(v) => push_escaped(&mut out, v.as_bytes()),
-        }
-    }
-    out.into_boxed_slice()
+    format::pack_into(&mut out, params)?;
+    Ok(out.into_boxed_slice())
+}
+
+// A reply with results: STATUS_OK, then pack(results), built in one buffer.
+pub fn pack_reply(results: &[Param]) -> Result<Vec<u8>, PackError> {
+    let mut out = vec![STATUS_OK];
+    format::pack_into(&mut out, results)?;
+    Ok(out)
 }
 
 // Returns None if the bytes don't follow the format.
 pub fn unpack(bytes: &[u8]) -> Option<Box<[Param]>> {
-    let mut params = Vec::new();
-    if bytes.is_empty() {
-        return Some(params.into_boxed_slice());
-    }
-
-    let mut tag = Vec::new();
-    let mut data = Vec::new();
-    let mut in_tag = true;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b != ESC {
-            if in_tag { tag.push(b) } else { data.push(b) }
-            i += 1;
-            continue;
-        }
-        match *bytes.get(i + 1)? {
-            ESC => if in_tag { tag.push(ESC) } else { data.push(ESC) },
-            b'[' if in_tag => in_tag = false,
-            b']' if !in_tag => {
-                params.push(decode(&tag, &data)?);
-                tag.clear();
-                data.clear();
-                in_tag = true;
-            }
-            _ => return None,
-        }
-        i += 2;
-    }
-    if in_tag {
-        return None;
-    }
-    params.push(decode(&tag, &data)?);
-    Some(params.into_boxed_slice())
-}
-
-fn decode(tag: &[u8], data: &[u8]) -> Option<Param> {
-    match tag {
-        b"i32" => Some(Param::I32(i32::from_be_bytes(data.try_into().ok()?))),
-        b"u8[]" => Some(Param::U8s(data.into())),
-        b"i32[]" => Some(Param::I32s(decode_array(data, i32::from_be_bytes)?)),
-        b"f64[]" => Some(Param::F64s(decode_array(data, f64::from_be_bytes)?)),
-        // Rejects bytes that aren't valid UTF-8.
-        b"char[]" => Some(Param::Chars(std::str::from_utf8(data).ok()?.into())),
-        _ => None,
-    }
+    format::unpack(bytes)
 }
 
 // Splits data into W-byte elements; fails if there are leftover bytes.
@@ -282,5 +218,99 @@ impl FromResult for i32 {
             }
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Param, PackError, escape, length};
+
+    type Pack = fn(&mut Vec<u8>, &[Param]) -> Result<(), PackError>;
+    type Unpack = fn(&[u8]) -> Option<Box<[Param]>>;
+    const FORMATS: [(&str, Pack, Unpack); 2] =
+        [("escape", escape::pack_into, escape::unpack), ("length", length::pack_into, length::unpack)];
+
+    fn packed(pack: Pack, params: &[Param]) -> Vec<u8> {
+        let mut out = Vec::new();
+        pack(&mut out, params).unwrap();
+        out
+    }
+
+    // Calls like the ones the bridge and the server send, with J bytes and empty values in them.
+    fn samples() -> Vec<Vec<Param>> {
+        vec![
+            vec![],
+            vec![Param::U8s(b"flush".as_slice().into())],
+            vec![
+                Param::U8s(b"write".as_slice().into()),
+                Param::I32(0x4A4A_4A4A), // "JJJJ"
+                Param::U8s((0..=255u8).cycle().take(5000).collect()),
+            ],
+            vec![Param::U8s(Box::new([])), Param::I32(-1), Param::U8s(b"J[J]JJ".as_slice().into())],
+            vec![Param::I32s(vec![0, -7, i32::MAX, i32::MIN, 0x4A].into()), Param::I32s(Box::new([]))],
+            vec![Param::F64s(vec![0.0, -1.5, f64::INFINITY, 1e-300].into()), Param::F64s(Box::new([]))],
+            vec![Param::Chars("héllo, wörld J ✓".into()), Param::Chars("".into())],
+        ]
+    }
+
+    #[test]
+    fn both_formats_round_trip() {
+        for (name, pack, unpack) in FORMATS {
+            for params in samples() {
+                let bytes = packed(pack, &params);
+                assert_eq!(unpack(&bytes).as_deref(), Some(&params[..]), "{name}: {params:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn nan_keeps_its_bits() {
+        let nan = f64::from_bits(0x7FF8_0000_DEAD_BEEF);
+        for (name, pack, unpack) in FORMATS {
+            let bytes = packed(pack, &[Param::F64s(vec![nan].into())]);
+            match unpack(&bytes).as_deref() {
+                Some([Param::F64s(v)]) => assert_eq!(v[0].to_bits(), nan.to_bits(), "{name}"),
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn pack_reply_puts_the_status_first() {
+        let results = [Param::I32(5)];
+        let reply = super::pack_reply(&results).unwrap();
+        assert_eq!(reply[0], super::STATUS_OK);
+        assert_eq!(&reply[1..], &*super::pack(&results).unwrap());
+    }
+
+    // Timing, not a check: cargo test --release pack_timing -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn pack_timing() {
+        use std::time::Instant;
+        let data: Box<[u8]> = (0..1 << 20).map(|i: u32| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        let call = [Param::U8s(b"write".as_slice().into()), Param::I32(0), Param::U8s(data)];
+        for (name, pack, unpack) in FORMATS {
+            let runs = 50;
+            let start = Instant::now();
+            for _ in 0..runs {
+                std::hint::black_box(packed(pack, std::hint::black_box(&call)));
+            }
+            let pack_us = start.elapsed().as_secs_f64() * 1e6 / runs as f64;
+            let bytes = packed(pack, &call);
+            let start = Instant::now();
+            for _ in 0..runs {
+                std::hint::black_box(unpack(std::hint::black_box(&bytes)));
+            }
+            let unpack_us = start.elapsed().as_secs_f64() * 1e6 / runs as f64;
+            println!("{name}: 1 MiB write call: pack {pack_us:.0} us, unpack {unpack_us:.0} us, {} bytes", bytes.len());
+        }
+    }
+
+    #[test]
+    fn neither_format_reads_the_other() {
+        let params = [Param::U8s(b"write".as_slice().into()), Param::I32(3)];
+        assert_eq!(length::unpack(&packed(escape::pack_into, &params)), None);
+        assert_eq!(escape::unpack(&packed(length::pack_into, &params)), None);
     }
 }

@@ -2,15 +2,17 @@
 # Run from your own machine: one complete traced test with the server and one client, reached
 # through the jump host (JUMP_HOST and SSH_KEY in config.sh).
 #
-#   scripts/run_traced_test.sh [TAG] [norandommap] [tcp|udp|tcp2]
+#   scripts/run_traced_test.sh [TAG] [norandommap] [tcp|udp|tcp2] [length|escape]
 #   FIO_RUNTIME=120 scripts/run_traced_test.sh long1      seconds per fio job (3 jobs)
 #   FIO_RUNTIME=90 scripts/run_traced_test.sh traced4 norandommap
 #   FIO_RUNTIME=90 scripts/run_traced_test.sh udp1 norandommap udp
 #   FIO_RUNTIME=90 scripts/run_traced_test.sh tcp2-1 tcp2
+#   FIO_RUNTIME=90 scripts/run_traced_test.sh tcp2-esc1 norandommap tcp2 escape
 #
 # TAG names the run (default: the time). norandommap adds norandommap=1 to the fio jobs, so the
 # I/O sizes stay uniform (see FIO_NORANDOMMAP in config.sh). tcp, udp or tcp2 picks the transport
-# the server and the bridge are built with (default: TRANSPORT in config.sh, tcp). Steps:
+# the server and the bridge are built with (default: TRANSPORT in config.sh, tcp), and length or
+# escape the wire format (default: ENCODING in config.sh, length). Steps:
 #   1. clear old trace files (TRACE_DIR/rcp_*.bin) on the server and the client
 #   2. server: git pull, build, start the server with tracing in the background
 #   3. client: git pull, build, start the bridge with tracing, attach the disk, run fio, detach
@@ -31,13 +33,14 @@ for arg in "$@"; do
 	case "$arg" in
 		norandommap) FIO_NORANDOMMAP=1 ;;
 		tcp | udp | tcp2) TRANSPORT="$arg" ;;
+		length | escape) ENCODING="$arg" ;;
 		-*)
-			echo "usage: $0 [TAG] [norandommap] [tcp|udp|tcp2]" >&2
+			echo "usage: $0 [TAG] [norandommap] [tcp|udp|tcp2] [length|escape]" >&2
 			exit 1
 			;;
 		*)
 			if [[ -n "$tag" ]]; then
-				echo "usage: $0 [TAG] [norandommap] [tcp|udp|tcp2]  (got two tags: '$tag' and '$arg')" >&2
+				echo "usage: $0 [TAG] [norandommap] [tcp|udp|tcp2] [length|escape]  (got two tags: '$tag' and '$arg')" >&2
 				exit 1
 			fi
 			tag="$arg"
@@ -101,7 +104,7 @@ if [[ -e "traces/$tag" || -e "fio_results/$tag" ]]; then
 fi
 fio_note=""
 [[ "$FIO_NORANDOMMAP" == 1 ]] && fio_note=", norandommap"
-step "traced test '$tag' over $TRANSPORT: server $SERVER_IP, client $client, fio ${FIO_RUNTIME}s x 3 jobs$fio_note"
+step "traced test '$tag' over $TRANSPORT ($ENCODING): server $SERVER_IP, client $client, fio ${FIO_RUNTIME}s x 3 jobs$fio_note"
 
 step "1. clearing old trace files"
 on "$SERVER_IP" "rm -f $TRACE_DIR/rcp_*.bin" || exit 1
@@ -119,7 +122,7 @@ fi
 # server.sh execs the server, so the saved PID is the server's own.
 started=1
 on "$SERVER_IP" "cd $REMOTE_DIR || exit 1
-	TRACE=1 TRACE_DIR=$TRACE_DIR TRANSPORT=$TRANSPORT setsid nohup scripts/server.sh > $server_log 2>&1 < /dev/null &
+	TRACE=1 TRACE_DIR=$TRACE_DIR TRANSPORT=$TRANSPORT ENCODING=$ENCODING setsid nohup scripts/server.sh > $server_log 2>&1 < /dev/null &
 	echo \$! > $server_pid_file
 	echo \"started scripts/server.sh (PID \$!); it pulls, builds, then listens. Log: $server_log\"" || exit 1
 # Wait for it to pull, build and listen, showing its log as it goes.
@@ -150,7 +153,7 @@ on "$SERVER_IP" "
 step "3. client: pull, attach, fio, detach"
 on "$client" "cd $REMOTE_DIR && git pull --ff-only" || exit 1
 step "3. client: build, start the bridge, attach the disk"
-on "$client" "cd $REMOTE_DIR && TRACE=1 TRANSPORT=$TRANSPORT scripts/client.sh prepare" || exit 1
+on "$client" "cd $REMOTE_DIR && TRACE=1 TRANSPORT=$TRANSPORT ENCODING=$ENCODING scripts/client.sh prepare" || exit 1
 step "3. client: fio, 3 jobs x ${FIO_RUNTIME}s, should finish about $(date -d "+$((3 * FIO_RUNTIME + 5)) seconds" +%T)"
 on "$client" "cd $REMOTE_DIR && TRACE=1 RUN_TAG=$tag FIO_RUNTIME=$FIO_RUNTIME FIO_IODEPTH=$FIO_IODEPTH \
 	FIO_NORANDOMMAP=$FIO_NORANDOMMAP scripts/client.sh fio" || exit 1

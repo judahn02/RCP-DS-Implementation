@@ -63,6 +63,10 @@ impl Connection {
 
     // Sends one message. Length and body go out in one write, so they travel together.
     pub fn send(&mut self, body: &[u8]) -> io::Result<()> {
+        // The receiver refuses anything bigger, and the 4-byte length couldn't hold much more.
+        if body.len() > MAX_MESSAGE {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "message too big to send"));
+        }
         self.stream.write_all(&[&(body.len() as u32).to_be_bytes()[..], body].concat())
     }
 

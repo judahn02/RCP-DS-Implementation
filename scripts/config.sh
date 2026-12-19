@@ -16,16 +16,32 @@ NBD_DEV="${NBD_DEV:-/dev/nbd0}"
 #   TRANSPORT=tcp2 scripts/run_clients.sh           from here (or scripts/run_traced_test.sh tcp2)
 # With udp the server's workers also use UDP ports SERVER_PORT+1 to SERVER_PORT+32.
 TRANSPORT="${TRANSPORT:-tcp}"
+# The wire format the parameters are packed in (src/stubs.rs): length (each value a type byte and a
+# 4-byte length, then its data) or escape (the first format, with J as an escape byte). Like
+# TRANSPORT, the server and every client must use the same one:
+#   ENCODING=escape TRANSPORT=tcp2 scripts/server.sh, and the same on run_clients.sh
+#   (or scripts/run_traced_test.sh tcp2 escape)
+ENCODING="${ENCODING:-length}"
 # Sets CARGO_FEATURES (the cargo build flags), LISTENING (an ss command that lists the server's
 # listening sockets) and OTHER_LISTENING (the same for the other protocol, TCP or UDP) from
-# TRANSPORT. Call it again after changing TRANSPORT.
+# TRANSPORT and ENCODING. Call it again after changing either.
 transport_settings() {
+	local features=()
 	case "$TRANSPORT" in
-		tcp) CARGO_FEATURES=(); LISTENING="ss -ltnH"; OTHER_LISTENING="ss -lunH" ;;
-		udp) CARGO_FEATURES=(--features udp); LISTENING="ss -lunH"; OTHER_LISTENING="ss -ltnH" ;;
-		tcp2) CARGO_FEATURES=(--features tcp2); LISTENING="ss -ltnH"; OTHER_LISTENING="ss -lunH" ;;
+		tcp) LISTENING="ss -ltnH"; OTHER_LISTENING="ss -lunH" ;;
+		udp) features+=(udp); LISTENING="ss -lunH"; OTHER_LISTENING="ss -ltnH" ;;
+		tcp2) features+=(tcp2); LISTENING="ss -ltnH"; OTHER_LISTENING="ss -lunH" ;;
 		*) echo "TRANSPORT must be tcp, udp or tcp2, not '$TRANSPORT'" >&2; exit 1 ;;
 	esac
+	case "$ENCODING" in
+		length) ;;
+		escape) features+=(escape) ;;
+		*) echo "ENCODING must be length or escape, not '$ENCODING'" >&2; exit 1 ;;
+	esac
+	CARGO_FEATURES=()
+	if ((${#features[@]})); then
+		CARGO_FEATURES=(--features "$(IFS=,; echo "${features[*]}")")
+	fi
 }
 transport_settings
 

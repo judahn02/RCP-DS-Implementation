@@ -29,7 +29,8 @@ Metrics, in ns from the trace (printed in microseconds):
 Metrics 1 and 4 use both VMs' clocks; the rest use one clock each.
 Side metric: fio latency - (B5 - B1) summed over the bridge requests that made up the fio I/O.
 
-The trace files record which transport the build used (TCP, UDP or TCP2). Under UDP and TCP2 the
+The trace files record which transport the build used (TCP, UDP or TCP2) and its wire format
+(escape or length; files from before the format was recorded are escape). Under UDP and TCP2 the
 report also prints two parts of metric 1 per operation: queue wait (server clock: a request waiting
 for a free worker) and send call (the call on its way to the server). Under UDP these are
 QUEUED -> ASSIGNED and B2 -> S1 (both clocks); under TCP2, S1 -> ASSIGNED and B1 -> B2 (bridge
@@ -83,6 +84,8 @@ S1, S2, S3, S4, S5, ACK, QUEUED, ASSIGNED, UNPACK_CALL, PACK_REPLY = 1, 2, 3, 4,
 # The four parts of the pack total, in the order they happen.
 PACK_PARTS = ["bridge pack", "server unpack", "server pack", "bridge unpack"]
 TRANSPORTS = {0: "TCP", 1: "UDP", 2: "TCP2"}
+# The wire format (src/stubs.rs). Files from before it was recorded have 0 there: they were escape.
+ENCODINGS = {0: "escape", 1: "length"}
 OPS = {0: "read", 1: "write", 3: "flush"}
 METRICS_TCP = ["1 request", "2 handler", "3 idle", "4 return", "5 ack"]
 # Under UDP and TCP2 metric 3 isn't waiting for a heartbeat: it's the worker packing the reply before
@@ -92,13 +95,14 @@ METRICS = METRICS_TCP  # main() switches it to METRICS_UDP for UDP and TCP2 trac
 
 
 def read_trace(path):
-    """Returns (kind, records, dropped, transport) for one trace file. transport: "TCP", "UDP" or "TCP2"."""
+    """Returns (kind, records, dropped, transport, encoding) for one trace file. transport: "TCP",
+    "UDP" or "TCP2"; encoding: the wire format, "escape" or "length"."""
     data = Path(path).read_bytes()
     if len(data) < 16 or data[:8] != MAGIC:
         raise ValueError(f"{path}: not a trace file")
-    version, kind, transport, size = struct.unpack_from("<HBBH", data, 8)
+    version, kind, transport, size, encoding = struct.unpack_from("<HBBHB", data, 8)
     dtype = DTYPES.get((kind, version))
-    if dtype is None or size != dtype.itemsize or transport not in TRANSPORTS:
+    if dtype is None or size != dtype.itemsize or transport not in TRANSPORTS or encoding not in ENCODINGS:
         raise ValueError(f"{path}: unsupported trace (version {version}, kind {kind}, record size {size})")
     pos, parts, dropped = 16, [], 0
     while pos + 8 <= len(data):
@@ -109,7 +113,7 @@ def read_trace(path):
         parts.append(np.frombuffer(data, dtype, available, pos))
         pos += count * size
     records = np.concatenate(parts) if parts else np.empty(0, dtype)
-    return kind, records, dropped, TRANSPORTS[transport]
+    return kind, records, dropped, TRANSPORTS[transport], ENCODINGS[encoding]
 
 
 def read_fio_log(path):
@@ -471,7 +475,7 @@ def plot_stacked(plt, t, out_dir, clients, bounds, sigmas, jobs, transport):
 
 
 def dump(path):
-    kind, records, dropped, transport = read_trace(path)
+    kind, records, dropped, transport, encoding = read_trace(path)
     w = csv.writer(sys.stdout)
     if kind == SERVER_KIND:
         w.writerow(["req_id", "kind", "t_ns"])
@@ -484,7 +488,7 @@ def dump(path):
         for r in records:
             w.writerow([r["cookie"], r["op"], r["offset"], r["length"], r["req_id"], r["heartbeats"],
                         r["error"]] + list(r["b"]) + [r[k] for k in packs])
-    print(f"# {len(records)} records, {dropped} dropped, {transport}", file=sys.stderr)
+    print(f"# {len(records)} records, {dropped} dropped, {transport}, {encoding}", file=sys.stderr)
 
 
 def main():
@@ -506,8 +510,8 @@ def main():
     bins, logs = collect(args.paths)
     bridges, servers, bridge_dirs, server_dirs, transports = [], [], [], [], set()
     for p in bins:
-        kind, records, dropped, transport = read_trace(p)
-        transports.add(transport)
+        kind, records, dropped, transport, encoding = read_trace(p)
+        transports.add((transport, encoding))
         if kind == SERVER_KIND:
             servers.append(records)
             server_dirs.append(p.parent)
@@ -519,7 +523,7 @@ def main():
             bridge_dirs.append(p.parent)
         name = "server" if kind == SERVER_KIND else "bridge"
         note = f", {dropped} DROPPED" if dropped else ""
-        print(f"{p}: {name}, {transport}, {len(records)} records{note}")
+        print(f"{p}: {name}, {transport}, {encoding}, {len(records)} records{note}")
     if not servers:
         sys.exit("no server trace (rcp_server_*.bin) found: copy it from the server VM too, "
                  "e.g. scripts/fetch_trace.sh TAG <server ip>")
@@ -527,8 +531,10 @@ def main():
         sys.exit("no bridge trace (rcp_bridge_*.bin) found: copy it from the client VM, "
                  "e.g. scripts/fetch_trace.sh TAG <client ip>")
     if len(transports) > 1:
-        sys.exit("these traces come from both a TCP and a UDP build: report on one run at a time")
-    transport = transports.pop()
+        sys.exit("these traces come from builds with different transports or wire formats: "
+                 "report on one run at a time")
+    transport, encoding = transports.pop()
+    label = f"{transport}, {encoding}"  # for titles
     udp = transport == "UDP"
     tcp2 = transport == "TCP2"
     global METRICS
@@ -552,7 +558,7 @@ def main():
         bridge, client = bridge[during], client[during]
 
     t = join(bridge, client, server)
-    print(f"\n{transport}: {len(t['op'])} requests joined (of {len(bridge)} bridge records)")
+    print(f"\n{label}: {len(t['op'])} requests joined (of {len(bridge)} bridge records)")
     if len(t["op"]) == 0:
         sys.exit("no bridge request matched a server request: are these traces from the same run?")
     jobs = fio_jobs(logs)
@@ -714,11 +720,11 @@ def main():
     saved = []
     plt = pyplot()
     if plt:
-        path = plot_stacked(plt, t, out_dir, clients, bounds, sigmas, jobs, transport)
+        path = plot_stacked(plt, t, out_dir, clients, bounds, sigmas, jobs, label)
         if path:
             saved.append(path)
         if "pack total" in t:
-            path = plot_pack_size(plt, t, out_dir, transport)
+            path = plot_pack_size(plt, t, out_dir, label)
             if path:
                 saved.append(path)
     if args.csv:

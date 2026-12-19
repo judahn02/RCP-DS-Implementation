@@ -12,6 +12,7 @@
 # writes a per-I/O latency log next to its JSON.
 # TRANSPORT=udp or TRANSPORT=tcp2 (see config.sh) builds the bridge for that transport; it must
 # match the server. A tcp2 bridge facing another kind of server stops with an error at startup.
+# ENCODING (see config.sh) must match the server too.
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -29,7 +30,7 @@ bridge_running() {
 
 prepare() {
 	cleanup
-	echo "building the bridge with TRANSPORT=$TRANSPORT"
+	echo "building the bridge with TRANSPORT=$TRANSPORT ENCODING=$ENCODING"
 	cargo build --release "${CARGO_FEATURES[@]}"
 	modprobe nbd
 

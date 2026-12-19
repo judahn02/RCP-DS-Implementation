@@ -5,7 +5,7 @@
 use std::io;
 use std::time::Duration;
 
-use crate::stubs::{FromResult, Param, ToParams, pack, unpack};
+use crate::stubs::{FromResult, PackError, Param, ToParams, pack, unpack};
 use crate::trace::now_ns;
 
 // The front ends.
@@ -72,11 +72,19 @@ pub enum RpcError {
     BadReply,
     // The result wasn't ready within CALL_TIMEOUT.
     Timeout,
+    // A parameter is too big to pack (over 4 GiB in the length format).
+    TooLarge,
 }
 
 impl From<io::Error> for RpcError {
     fn from(e: io::Error) -> Self {
         RpcError::Io(e)
+    }
+}
+
+impl From<PackError> for RpcError {
+    fn from(_: PackError) -> Self {
+        RpcError::TooLarge
     }
 }
 
@@ -111,7 +119,10 @@ impl RpcClient {
 }
 
 // pack(params), and when tracing, how long that took in trace.pack_ns.
-fn pack_traced(params: &[Param], trace: &mut Option<&mut CallTrace>) -> Box<[u8]> {
+fn pack_traced(
+    params: &[Param],
+    trace: &mut Option<&mut CallTrace>,
+) -> Result<Box<[u8]>, PackError> {
     let Some(t) = trace.as_deref_mut() else {
         return pack(params);
     };

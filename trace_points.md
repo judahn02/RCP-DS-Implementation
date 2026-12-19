@@ -1,6 +1,6 @@
 # Trace points
 
-Where each timestamp is taken, under each transport, and where the packing and unpacking (the stubs in `src/stubs.rs`) runs between them. How tracing works and how to run it: [testing.md](testing.md). Design details: [udp_design.md](udp_design.md) section 10, [tcp2_design.md](tcp2_design.md) section 9.
+Where each timestamp is taken, under each transport, and where the packing and unpacking (the stubs in `src/stubs.rs`) runs between them. The points are the same for both wire formats (escape and length, see [readme.md](readme.md)); only how long packing takes changes. How tracing works and how to run it: [testing.md](testing.md). Design details: [udp_design.md](udp_design.md) section 10, [tcp2_design.md](tcp2_design.md) section 9.
 
 ## Bridge points (B#, bridge clock)
 

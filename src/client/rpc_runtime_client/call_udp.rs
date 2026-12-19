@@ -199,7 +199,7 @@ impl Link {
         // ---- 2 and 3. The call out, the reply back ----
         let mut request = vec![Param::U8s(name.as_bytes().into()), Param::I32(id)];
         request.extend(args);
-        let mut out = Outgoing::new(pack_traced(&request, &mut trace).into_vec(), Instant::now());
+        let mut out = Outgoing::new(pack_traced(&request, &mut trace)?.into_vec(), Instant::now());
         let mut inc = Incoming::new();
         // The server has the whole call: stop sending it.
         let mut accepted = false;

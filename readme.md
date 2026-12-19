@@ -37,6 +37,15 @@ The UDP server also uses UDP ports 8081–8112 for its workers (the port given +
 
 A third transport, `tcp2` (one TCP connection per bridge that stays open, with the result sent as soon as it's ready), is described in [tcp2_design.md](tcp2_design.md). Build it with `--features tcp2`, the same way on both sides; on the VMs, `TRANSPORT=tcp2`.
 
+### Wire format
+
+The parameters and results are packed by `src/stubs.rs`, in one of two formats picked at build time:
+
+- **length** (the default): each value is a 1-byte type, a 4-byte big-endian length, then its data, copied as it is ([src/stubs/length.rs](src/stubs/length.rs)).
+- **escape** (`--features escape`): the first format, with `J` as an escape byte between values and doubled inside them ([src/stubs/escape.rs](src/stubs/escape.rs)). Every byte is checked for `J`, so it's much slower on large blocks: about 1.5 ms to pack 1 MiB, against about 36 µs for the length format.
+
+Both sides must be built the same way. A mismatch is refused (every call fails with `Rejected`), not misread. It combines with any transport, e.g. `--features tcp2,escape`; on the VMs, `ENCODING=escape` (`scripts/config.sh`). To time the two formats on your machine: `cargo test --release pack_timing -- --ignored --nocapture`.
+
 ### Batch of clients
 
 To run a batch of clients at the same time (change the `10` if you don't want to use 10):

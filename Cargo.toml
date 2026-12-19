@@ -15,3 +15,6 @@ udp = []
 # Use the tcp2 transport: one TCP connection per bridge, kept open (src/transport/tcp2.rs,
 # tcp2_design.md). Not together with udp.
 tcp2 = []
+# Use the first wire format, with J as an escape byte (src/stubs/escape.rs), instead of the
+# length-prefixed one (src/stubs/length.rs). Both ends must be built the same way.
+escape = []

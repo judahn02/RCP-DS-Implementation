@@ -62,7 +62,7 @@ impl Link {
         if let Some(t) = trace.as_deref_mut() {
             t.call_sent = now_ns();
         }
-        conn.send(&pack_traced(&request, &mut trace))?;
+        conn.send(&pack_traced(&request, &mut trace)?)?;
         if Self::read_reply(&mut conn, &mut None)?.0 != STATUS_ACCEPTED {
             return Err(RpcError::Rejected);
         }
@@ -70,7 +70,7 @@ impl Link {
         // in a loop, heartbeat until the result is received.
         // If a heartbeat gets no answer, the error goes back to the caller.
         let heartbeat = [Param::U8s(b"heartbeat".as_slice().into()), Param::I32(id)];
-        let ack = pack(&[Param::U8s(b"ack".as_slice().into()), Param::I32(id)]);
+        let ack = pack(&[Param::U8s(b"ack".as_slice().into()), Param::I32(id)])?;
         let started = Instant::now();
         let mut wait = FIRST_HEARTBEAT;
         loop {
@@ -79,7 +79,7 @@ impl Link {
                 t.heartbeat_sent = now_ns();
                 t.heartbeats += 1;
             }
-            conn.send(&pack(&heartbeat))?;
+            conn.send(&pack(&heartbeat)?)?;
             let (status, results) = Self::read_reply(&mut conn, &mut trace)?;
             match status {
                 STATUS_IN_PROGRESS => {}
@@ -110,7 +110,7 @@ impl Link {
     // Sends one message on a fresh connection and returns the reply.
     fn request(&self, params: &[Param]) -> Result<(u8, Box<[Param]>), RpcError> {
         let mut conn = transport::connect(&self.addr)?;
-        conn.send(&pack(params))?;
+        conn.send(&pack(params)?)?;
         Self::read_reply(&mut conn, &mut None)
     }
 

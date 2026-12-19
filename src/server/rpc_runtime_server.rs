@@ -6,7 +6,7 @@
 use super::requests::{Progress, RequestTable};
 use super::slots::{Handler, SLOT_COUNT, slot};
 
-use crate::stubs::{Param, STATUS_OK, pack, unpack};
+use crate::stubs::{Param, STATUS_ERROR, pack_reply, unpack};
 use crate::trace;
 
 #[cfg(any(feature = "udp", feature = "tcp2"))]
@@ -186,8 +186,9 @@ impl<S> Runtime<S> {
         self.requests.is_issued(*id).then_some((*id, rest))
     }
 
+    // STATUS_OK and the packed results, or STATUS_ERROR if they are too big to pack.
     fn ok_reply(results: &[Param]) -> Vec<u8> {
-        [&[STATUS_OK][..], &pack(results)].concat()
+        pack_reply(results).unwrap_or_else(|_| vec![STATUS_ERROR])
     }
 
     // ok_reply for call id's results. When tracing, records how long it took as PACK_REPLY.
